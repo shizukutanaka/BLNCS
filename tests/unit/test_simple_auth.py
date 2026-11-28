@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -44,6 +45,23 @@ def test_generate_api_key_stores_hashed_secret(temp_auth_file):
     stored_entry = stored_tokens[0]
     assert "api_key" not in stored_entry
     assert stored_entry["api_key_hash"] == token.api_key_hash
+
+
+def test_auth_storage_is_owner_only(temp_auth_file):
+    auth = SimpleAuth(str(temp_auth_file))
+
+    auth.generate_api_key("service")
+
+    assert stat.S_IMODE(os.stat(temp_auth_file).st_mode) == 0o600
+
+
+def test_existing_auth_storage_permissions_are_tightened(temp_auth_file):
+    temp_auth_file.write_text(json.dumps({"version": 1, "tokens": []}), encoding="utf-8")
+    os.chmod(temp_auth_file, 0o660)
+
+    SimpleAuth(str(temp_auth_file))
+
+    assert stat.S_IMODE(os.stat(temp_auth_file).st_mode) == 0o600
 
 
 def test_rotate_api_key_invalidates_old_key(temp_auth_file):
