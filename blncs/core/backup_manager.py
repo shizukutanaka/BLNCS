@@ -5,7 +5,6 @@ BLNCS Backup and Recovery
 Lightweight backup and recovery utilities.
 """
 
-import asyncio
 import json
 import logging
 import shutil
@@ -20,6 +19,8 @@ from typing import Any, Dict, List, Optional, Set
 from ..core.exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
+
+_TAR_COMPRESSION_NAMES = {"gzip": "gz"}
 
 
 @dataclass
@@ -58,11 +59,7 @@ class BackupManager:
 
     def create_backup(self, config: BackupConfig) -> BackupResult:
         """Create a backup"""
-        start_time = (
-            asyncio.get_event_loop().time
-            if asyncio.get_event_loop().is_running()
-            else time.time()
-        )
+        start_time = time.time()
 
         try:
             # Generate backup filename
@@ -72,8 +69,11 @@ class BackupManager:
             if config.compression == "none":
                 backup_path = self.base_backup_dir / f"{backup_name}.backup"
             else:
+                tar_compression = _TAR_COMPRESSION_NAMES.get(
+                    config.compression, config.compression
+                )
                 backup_path = (
-                    self.base_backup_dir / f"{backup_name}.tar.{config.compression}"
+                    self.base_backup_dir / f"{backup_name}.tar.{tar_compression}"
                 )
 
             # Check if backup already in progress
@@ -90,11 +90,7 @@ class BackupManager:
                 else:
                     result = self._create_compressed_backup(config, backup_path)
 
-                duration = (
-                    asyncio.get_event_loop().time() - start_time
-                    if asyncio.get_event_loop().is_running()
-                    else time.time() - start_time
-                )
+                duration = time.time() - start_time
 
                 return BackupResult(
                     success=True,
@@ -108,11 +104,7 @@ class BackupManager:
                 self._active_backups.discard(str(backup_path))
 
         except Exception as e:
-            duration = (
-                asyncio.get_event_loop().time() - start_time
-                if asyncio.get_event_loop().is_running()
-                else time.time() - start_time
-            )
+            duration = time.time() - start_time
             return BackupResult(success=False, duration=duration, error_message=str(e))
 
     def _create_uncompressed_backup(
@@ -164,7 +156,10 @@ class BackupManager:
         file_count = 0
         total_size = 0
 
-        with tarfile.open(backup_path, f"w:{config.compression}") as tar:
+        tar_compression = _TAR_COMPRESSION_NAMES.get(
+            config.compression, config.compression
+        )
+        with tarfile.open(backup_path, f"w:{tar_compression}") as tar:
             for source_path in config.source_paths:
                 source = Path(source_path)
                 if source.exists():
@@ -286,7 +281,7 @@ class BackupManager:
             raise ValidationError(f"Backup file not found: {backup_path}")
 
         try:
-            if backup_path.suffix.startswith(".tar"):
+            if ".tar" in backup_path.suffixes:
                 # Extract tar archive. filter="data" (PEP 706) is required:
                 # the archive path is caller-supplied, so members with
                 # absolute paths, ".." components or escaping links must
