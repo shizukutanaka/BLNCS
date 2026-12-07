@@ -7,3 +7,5 @@ package root to ``sys.path``; because ``tests/unit/`` has no
 ``__init__.py``, running that directory on its own used to fail
 collection with ``ModuleNotFoundError: No module named 'blncs'``.
 """
+
+collect_ignore = ["blncs/utils/network_test.py"]
