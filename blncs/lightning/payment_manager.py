@@ -38,10 +38,12 @@ class PaymentManager:
     def __init__(self, data_dir: str = "data"):
         self.data_dir = data_dir
         self.payments: Dict[str, PaymentRecord] = {}
+        self.dropped_entry_count = 0
         self.load_payments()
 
-    def load_payments(self):
+    def load_payments(self) -> int:
         """支払い履歴読み込み"""
+        dropped_count = 0
         try:
             import os
 
@@ -49,11 +51,28 @@ class PaymentManager:
             if os.path.exists(payments_file):
                 with open(payments_file, "r") as f:
                     data = json.load(f)
-                    for payment_hash, payment_data in data.items():
+                if not isinstance(data, dict):
+                    raise ValueError("payment state must be a JSON object")
+                for payment_hash, payment_data in data.items():
+                    try:
                         self.payments[payment_hash] = PaymentRecord(**payment_data)
+                    except Exception as entry_error:
+                        dropped_count += 1
+                        logger.warning(
+                            "Skipping invalid payment entry %s: %s",
+                            payment_hash,
+                            entry_error,
+                        )
                 logger.info(f"Loaded {len(self.payments)} payments")
+                if dropped_count:
+                    logger.warning(
+                        "Dropped %d invalid payment entries while loading state",
+                        dropped_count,
+                    )
         except Exception as e:
             logger.error(f"Failed to load payments: {e}")
+        self.dropped_entry_count = dropped_count
+        return dropped_count
 
     def save_payments(self):
         """支払い履歴保存"""

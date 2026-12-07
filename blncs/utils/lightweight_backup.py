@@ -70,20 +70,43 @@ class LightweightBackupManager:
 
         # Load existing backups
         self.backups: List[BackupInfo] = []
+        self.dropped_entry_count = 0
         self._load_manifest()
 
-    def _load_manifest(self):
+    def _load_manifest(self) -> int:
         """Load backup manifest"""
+        dropped_count = 0
         if self.manifest_file.exists():
             try:
                 with open(self.manifest_file, "r") as f:
                     data = json.load(f)
-                    for item in data.get("backups", []):
+                backup_entries = data.get("backups", [])
+                if not isinstance(backup_entries, list):
+                    raise ValueError("backup manifest entries must be a list")
+                for index, item in enumerate(backup_entries):
+                    try:
                         backup = BackupInfo(**item)
-                        if Path(backup.path).exists():
-                            self.backups.append(backup)
+                    except Exception as entry_error:
+                        dropped_count += 1
+                        print(
+                            f"Skipping invalid backup manifest entry {index}: {entry_error}"
+                        )
+                        continue
+                    if Path(backup.path).exists():
+                        self.backups.append(backup)
+                    else:
+                        dropped_count += 1
+                        print(
+                            f"Skipping backup manifest entry {index}: file does not exist: {backup.path}"
+                        )
+                if dropped_count:
+                    print(
+                        f"Dropped {dropped_count} backup manifest entries while loading"
+                    )
             except Exception as e:
                 print(f"Failed to load backup manifest: {e}")
+        self.dropped_entry_count = dropped_count
+        return dropped_count
 
     def _save_manifest(self):
         """Save backup manifest"""
