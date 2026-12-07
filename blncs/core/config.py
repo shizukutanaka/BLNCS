@@ -154,6 +154,20 @@ class ConfigManager:
     - Encryption for sensitive values (optional)
     """
 
+    # Deeply nested input is rejected before the recursive placeholder
+    # substitution pass. The limit is intentionally far above normal
+    # configuration shapes while remaining far below Python's recursion limit.
+    _MAX_CONFIG_NESTING_DEPTH = 100
+    _CONFIG_SECTIONS = (
+        "lightning",
+        "database",
+        "cache",
+        "security",
+        "api",
+        "logging",
+        "performance",
+    )
+
     def __init__(
         self,
         config_path: Optional[str] = None,
@@ -326,11 +340,83 @@ class ConfigManager:
         try:
             with open(self._config_path, "r", encoding="utf-8") as f:
                 if self._config_path.suffix in {".yaml", ".yml"}:
-                    return yaml.safe_load(f) or {}
+                    data = yaml.safe_load(f)
+                    if data is None:
+                        data = {}
                 else:
-                    return json.load(f)
+                    data = json.load(f)
         except Exception as e:
             raise ConfigurationError(f"Failed to load config: {e}")
+
+        return self._validate_loaded_config_data(data)
+
+    @classmethod
+    def _validate_loaded_config_data(cls, data: Any) -> Dict[str, Any]:
+        """Validate the shape of configuration data at the loading boundary.
+
+        Syntax-valid JSON/YAML can still be structurally unusable as BLNCS
+        configuration (for example a top-level array, or a section containing
+        an array). Such input must be rejected with an explicit reason before
+        recursive processing or dataclass updates turn it into an unrelated
+        AttributeError/RecursionError.
+        """
+        if not isinstance(data, dict):
+            raise ConfigurationError(
+                "Configuration root must be an object (dict), "
+                f"got {type(data).__name__}"
+            )
+
+        cls._validate_config_nesting(data)
+
+        for section in cls._CONFIG_SECTIONS:
+            if section in data and not isinstance(data[section], dict):
+                raise ConfigurationError(
+                    f"Configuration section '{section}' must be an object (dict), "
+                    f"got {type(data[section]).__name__}"
+                )
+
+        return data
+
+    @classmethod
+    def _validate_config_nesting(cls, data: Dict[str, Any]):
+        """Reject cyclic or excessively deep configuration structures.
+
+        YAML aliases can create circular references, and very deep JSON can
+        otherwise crash the recursive environment-placeholder substitution.
+        The traversal is iterative so validation itself remains safe.
+        """
+        stack = [(data, 0, False)]
+        active_containers = set()
+
+        while stack:
+            value, depth, exiting = stack.pop()
+
+            if exiting:
+                active_containers.discard(id(value))
+                continue
+
+            if not isinstance(value, (dict, list)):
+                continue
+
+            if depth > cls._MAX_CONFIG_NESTING_DEPTH:
+                raise ConfigurationError(
+                    "Configuration nesting exceeds the maximum supported depth "
+                    f"of {cls._MAX_CONFIG_NESTING_DEPTH} levels"
+                )
+
+            container_id = id(value)
+            if container_id in active_containers:
+                raise ConfigurationError(
+                    "Configuration contains a circular reference"
+                )
+
+            active_containers.add(container_id)
+            stack.append((value, depth, True))
+
+            children = value.values() if isinstance(value, dict) else value
+            for child in children:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1, False))
 
     _ENV_PLACEHOLDER_PATTERN = re.compile(r"\$\{([^}]+)\}")
 
@@ -1170,8 +1256,23 @@ class ConfigManager:
                         data = json.load(f)
 
                 results["checks"]["parseable"] = True
-                results["checks"]["has_version"] = "version" in data
-                results["checks"]["has_environment"] = "environment" in data
+
+                try:
+                    self._validate_loaded_config_data(data)
+                    results["checks"]["structure_valid"] = True
+                except ConfigurationError as structure_error:
+                    results["valid"] = False
+                    results["errors"].append(
+                        f"Configuration structure invalid: {structure_error}"
+                    )
+                    results["checks"]["structure_valid"] = False
+
+                if isinstance(data, dict):
+                    results["checks"]["has_version"] = "version" in data
+                    results["checks"]["has_environment"] = "environment" in data
+                else:
+                    results["checks"]["has_version"] = False
+                    results["checks"]["has_environment"] = False
 
             except Exception as e:
                 results["valid"] = False
