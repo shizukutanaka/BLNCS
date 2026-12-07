@@ -327,7 +327,18 @@ class TranslationService:
         if self.cache_file.exists():
             try:
                 with open(self.cache_file, "r", encoding="utf-8") as f:
-                    self.translation_cache = json.load(f)
+                    cache_data = json.load(f)
+
+                if not isinstance(cache_data, dict):
+                    logger.error(
+                        "Ignoring translation cache %s: cache root must be a "
+                        "JSON object (dict), got %s",
+                        self.cache_file,
+                        type(cache_data).__name__,
+                    )
+                    return
+
+                self.translation_cache = cache_data
             except Exception as e:
                 logger.error(f"Error loading translation cache: {e}")
 

@@ -263,6 +263,98 @@ class TestConfigValidation(unittest.TestCase):
         self.assertTrue(result["checks"]["parseable"])
         self.assertTrue(result["checks"]["has_version"])
 
+    def test_top_level_list_config_is_rejected_with_reason(self):
+        """A syntax-valid top-level array must not become an AttributeError"""
+        with open(self.config_path, "w") as f:
+            json.dump([], f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("Configuration root must be an object", config._load_error)
+        self.assertIn("got list", config._load_error)
+        self.assertEqual(config.lightning.network, LightningConfig().network)
+
+        result = config.validate_configuration_integrity()
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["checks"]["structure_valid"])
+        self.assertTrue(
+            any("Configuration root must be an object" in e for e in result["errors"])
+        )
+
+    def test_list_valued_section_is_rejected_with_reason(self):
+        """A list-valued section must not reach dataclass .items() updates"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": ["not", "an", "object"],
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("Configuration section 'lightning'", config._load_error)
+        self.assertIn("got list", config._load_error)
+        self.assertEqual(config.lightning.network, LightningConfig().network)
+
+        result = config.validate_configuration_integrity()
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["checks"]["structure_valid"])
+        self.assertTrue(
+            any("Configuration section 'lightning'" in e for e in result["errors"])
+        )
+
+    def test_deeply_nested_config_is_rejected_before_recursive_processing(self):
+        """Deep input must be rejected by depth validation, not RecursionError"""
+        nested = {}
+        current = nested
+        for _ in range(150):
+            current["x"] = {}
+            current = current["x"]
+        current["x"] = "end"
+
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet"},
+            "deep": nested,
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("maximum supported depth", config._load_error)
+        self.assertEqual(config.lightning.network, "testnet")
+
+        result = config.validate_configuration_integrity()
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["checks"]["structure_valid"])
+        self.assertTrue(
+            any("maximum supported depth" in e for e in result["errors"])
+        )
+
+    def test_circular_yaml_config_is_rejected_with_reason(self):
+        """YAML aliases must not send recursive processing into a cycle"""
+        self.config_path = self.config_path.with_suffix(".yaml")
+        self.config_path.write_text(
+            "version: '2.0.0'\n"
+            "environment: test\n"
+            "lightning: &lightning\n"
+            "  network: testnet\n"
+            "  self: *lightning\n"
+        )
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("circular reference", config._load_error)
+
     def test_invalid_config_file(self):
         """Test handling of invalid config file"""
         # Create invalid JSON
