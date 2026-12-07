@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -171,6 +172,7 @@ class SimpleAuth:
         )
 
         self._load_storage()
+        self._enforce_storage_permissions()
         self._load_env_tokens()
 
     # ------------------------------------------------------------------
@@ -733,11 +735,45 @@ class SimpleAuth:
                 "updated_at": time.time(),
                 "tokens": [token.to_dict() for token in self._tokens.values()],
             }
-            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.storage_path.with_suffix(".tmp")
-            with tmp_path.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            tmp_path.replace(self.storage_path)
+            parent = self.storage_path.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w",
+                    encoding="utf-8",
+                    dir=str(parent),
+                    prefix=f".{self.storage_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    tmp_path = Path(handle.name)
+                    json.dump(
+                        payload, handle, ensure_ascii=False, indent=2, sort_keys=True
+                    )
+                os.chmod(tmp_path, 0o600)
+                tmp_path.replace(self.storage_path)
+            except Exception:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError as cleanup_error:
+                        self.logger.warning(
+                            "Failed to remove temporary auth storage file %s: %s",
+                            tmp_path,
+                            cleanup_error,
+                        )
+                raise
+
+    def _enforce_storage_permissions(self) -> None:
+        if not self.storage_path.exists():
+            return
+        try:
+            os.chmod(self.storage_path, 0o600)
+        except OSError as e:
+            self.logger.warning(
+                "Failed to restrict auth storage permissions: %s", e
+            )
 
     def _generate_api_key_value(self) -> str:
         return "blncs_" + secrets.token_urlsafe(24)

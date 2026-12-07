@@ -199,14 +199,7 @@ class LightweightBackupManager:
             return False
 
         try:
-            if backup_file.suffix == ".gz":
-                # Decompress gzipped file
-                import gzip
-
-                with gzip.open(backup_file, "rb") as f_in:
-                    with open(target, "wb") as f_out:
-                        shutil.copyfileobj(f_in, f_out)
-            elif backup_file.suffixes == [".tar", ".gz"]:
+            if backup_file.suffixes == [".tar", ".gz"]:
                 # Extract tar.gz file
                 import tarfile
 
@@ -215,6 +208,13 @@ class LightweightBackupManager:
                 # the target directory (absolute paths, "..", bad links).
                 with tarfile.open(backup_file, "r:gz") as tar:
                     tar.extractall(target.parent, filter="data")
+            elif backup_file.suffix == ".gz":
+                # Decompress gzipped file
+                import gzip
+
+                with gzip.open(backup_file, "rb") as f_in:
+                    with open(target, "wb") as f_out:
+                        shutil.copyfileobj(f_in, f_out)
             else:
                 # Copy file directly
                 shutil.copy2(backup_file, target)
@@ -224,6 +224,11 @@ class LightweightBackupManager:
         except Exception as e:
             print(f"Restore failed: {e}")
             return False
+
+    def list_backups(self) -> List[BackupInfo]:
+        """List registered backups that still exist, newest first."""
+        existing = [backup for backup in self.backups if Path(backup.path).exists()]
+        return sorted(existing, key=lambda backup: backup.timestamp, reverse=True)
 
     def _cleanup_old_backups(self):
         """Clean up old backups"""
