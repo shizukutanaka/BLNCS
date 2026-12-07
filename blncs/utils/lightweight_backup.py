@@ -231,6 +231,11 @@ class LightweightBackupManager:
                 # the target directory (absolute paths, "..", bad links).
                 with tarfile.open(backup_file, "r:gz") as tar:
                     tar.extractall(target.parent, filter="data")
+            elif backup_file.suffix == ".tar":
+                import tarfile
+
+                with tarfile.open(backup_file, "r:") as tar:
+                    tar.extractall(target.parent, filter="data")
             elif backup_file.suffix == ".gz":
                 # Decompress gzipped file. Write to a sibling temporary
                 # file first: gzip errors are often detected only after
