@@ -209,12 +209,35 @@ class LightweightBackupManager:
                 with tarfile.open(backup_file, "r:gz") as tar:
                     tar.extractall(target.parent, filter="data")
             elif backup_file.suffix == ".gz":
-                # Decompress gzipped file
+                # Decompress gzipped file. Write to a sibling temporary
+                # file first: gzip errors are often detected only after
+                # part of the stream has been read, so opening the target
+                # directly would truncate an existing good file before the
+                # input is known to be valid.
                 import gzip
 
-                with gzip.open(backup_file, "rb") as f_in:
-                    with open(target, "wb") as f_out:
-                        shutil.copyfileobj(f_in, f_out)
+                temp_output = None
+                try:
+                    with gzip.open(backup_file, "rb") as f_in:
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=target.parent,
+                            prefix=f".{target.name}.",
+                            delete=False,
+                        ) as f_out:
+                            temp_output = Path(f_out.name)
+                            shutil.copyfileobj(f_in, f_out)
+
+                    if target.exists():
+                        shutil.copymode(target, temp_output)
+                    os.replace(temp_output, target)
+                except Exception:
+                    if temp_output is not None:
+                        try:
+                            temp_output.unlink()
+                        except OSError:
+                            pass
+                    raise
             else:
                 # Copy file directly
                 shutil.copy2(backup_file, target)
