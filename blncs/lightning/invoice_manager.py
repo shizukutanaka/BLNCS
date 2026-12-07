@@ -52,21 +52,40 @@ class InvoiceManager:
         self.invoices: Dict[str, Invoice] = {}
         self.invoice_file = self.data_dir / "invoices.json"
         self.logger = logging.getLogger("BLNCS_InvoiceManager")
+        self.dropped_entry_count = 0
 
         self._load_invoices()
 
-    def _load_invoices(self):
+    def _load_invoices(self) -> int:
         """Load invoices from storage"""
+        dropped_count = 0
         if self.invoice_file.exists():
             try:
                 with open(self.invoice_file, "r") as f:
                     data = json.load(f)
-                    for payment_hash, invoice_data in data.items():
+                if not isinstance(data, dict):
+                    raise ValueError("invoice state must be a JSON object")
+                for payment_hash, invoice_data in data.items():
+                    try:
                         self.invoices[payment_hash] = Invoice(**invoice_data)
+                    except Exception as entry_error:
+                        dropped_count += 1
+                        self.logger.warning(
+                            "Skipping invalid invoice entry %s: %s",
+                            payment_hash,
+                            entry_error,
+                        )
 
                 self.logger.info(f"Loaded {len(self.invoices)} invoices")
+                if dropped_count:
+                    self.logger.warning(
+                        "Dropped %d invalid invoice entries while loading state",
+                        dropped_count,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load invoices: {e}")
+        self.dropped_entry_count = dropped_count
+        return dropped_count
 
     def _save_invoices(self):
         """Save invoices to storage"""

@@ -84,25 +84,46 @@ class DisasterRecoverySystem:
         self._metadata_file = self.backup_root / "backups.json"
         self._backups: Dict[str, BackupMetadata] = {}
         self._lock = threading.RLock()
+        self.dropped_entry_count = 0
 
         # Load existing backup metadata
         self._load_metadata()
 
-    def _load_metadata(self):
+    def _load_metadata(self) -> int:
         """Load backup metadata from disk"""
+        dropped_count = 0
         if not self._metadata_file.exists():
-            return
+            self.dropped_entry_count = 0
+            return 0
 
         try:
             with open(self._metadata_file, "r") as f:
                 data = json.load(f)
-                for backup_data in data.get("backups", []):
+            backup_entries = data.get("backups", [])
+            if not isinstance(backup_entries, list):
+                raise ValueError("backup metadata entries must be a list")
+            for index, backup_data in enumerate(backup_entries):
+                try:
                     backup = BackupMetadata(**backup_data)
                     self._backups[backup.backup_id] = backup
+                except Exception as entry_error:
+                    dropped_count += 1
+                    logger.warning(
+                        "Skipping invalid backup metadata entry %d: %s",
+                        index,
+                        entry_error,
+                    )
 
             logger.info("Loaded metadata for %d backups", len(self._backups))
+            if dropped_count:
+                logger.warning(
+                    "Dropped %d invalid backup metadata entries while loading state",
+                    dropped_count,
+                )
         except Exception as e:
             logger.error("Failed to load backup metadata: %s", e)
+        self.dropped_entry_count = dropped_count
+        return dropped_count
 
     def _save_metadata(self):
         """Save backup metadata to disk"""
