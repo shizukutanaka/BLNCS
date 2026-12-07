@@ -36,6 +36,26 @@ def test_directory_backup_restores_tar_archive_to_original_path(tmp_path):
     assert payload.read_text(encoding="utf-8") == "important-data\n"
 
 
+def test_uncompressed_directory_backup_restores_tar_archive_to_original_path(tmp_path):
+    source = tmp_path / "data-directory"
+    source.mkdir()
+    nested = source / "nested"
+    nested.mkdir()
+    payload = nested / "important.txt"
+    payload.write_text("important-data\n", encoding="utf-8")
+    manager = LightweightBackupManager(str(tmp_path / "backups"))
+    manager.compression_enabled = False
+
+    info = manager.create_backup(str(source), backup_name="directory-backup")
+
+    assert info is not None
+    assert Path(info.path).suffix == ".tar"
+    shutil.rmtree(source)
+
+    assert manager.restore_backup(info.path, str(source))
+    assert payload.read_text(encoding="utf-8") == "important-data\n"
+
+
 def test_invalid_gzip_restore_does_not_clobber_existing_target(tmp_path):
     backup_file = tmp_path / "broken.gz"
     backup_file.write_bytes(b"not gzip data")
