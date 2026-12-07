@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 import tarfile
+import tempfile
 import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -300,6 +301,19 @@ class DisasterRecoverySystem:
                 if len(members) == 0:
                     logger.error("Backup archive is empty: %s", backup_id)
                     return False
+                file_member_count = sum(
+                    1
+                    for member in members
+                    if member.isfile() or member.issym() or member.islnk()
+                )
+                if file_member_count != backup.file_count:
+                    logger.error(
+                        "Backup archive member count mismatch for %s: expected %d, got %d",
+                        backup_id,
+                        backup.file_count,
+                        file_member_count,
+                    )
+                    return False
 
             # Update metadata
             with self._lock:
@@ -348,11 +362,7 @@ class DisasterRecoverySystem:
         try:
             logger.info("Restoring backup %s to %s", backup_id, restore_path)
 
-            # filter="data" (PEP 706): never let archive members write
-            # outside restore_dir, even if an archive on disk was replaced
-            # or tampered with after its checksum was recorded.
-            with tarfile.open(archive_path, "r:gz") as tar:
-                tar.extractall(restore_dir, filter="data")
+            self._extract_archive(archive_path, restore_dir, backup.file_count)
 
             logger.info("Backup restored successfully: %s", backup_id)
             return True
@@ -360,6 +370,41 @@ class DisasterRecoverySystem:
         except Exception as e:
             logger.exception("Backup restore failed: %s", e)
             return False
+
+    def _extract_archive(
+        self, archive_path: Path, restore_dir: Path, expected_file_count: int
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging = Path(temp_dir) / "extracted"
+            staging.mkdir()
+            file_member_count = 0
+            compressed_stream = gzip.open(archive_path, "rb")
+            try:
+                with tarfile.open(fileobj=compressed_stream, mode="r|") as tar:
+
+                    def members():
+                        nonlocal file_member_count
+                        for member in tar:
+                            if member.isfile() or member.issym() or member.islnk():
+                                file_member_count += 1
+                            yield member
+
+                    # filter="data" (PEP 706): never let archive members write
+                    # outside restore_dir, even if an archive on disk was replaced
+                    # or tampered with after its checksum was recorded.
+                    tar.extractall(staging, members=members(), filter="data")
+                while compressed_stream.read(1024 * 1024):
+                    pass
+            finally:
+                compressed_stream.close()
+
+            if file_member_count != expected_file_count:
+                raise tarfile.TarError(
+                    "archive member count mismatch: "
+                    f"expected {expected_file_count}, got {file_member_count}"
+                )
+
+            shutil.copytree(staging, restore_dir, dirs_exist_ok=True, symlinks=True)
 
     def _calculate_checksum(self, file_path: Path) -> str:
         """Calculate SHA-256 checksum of file"""
