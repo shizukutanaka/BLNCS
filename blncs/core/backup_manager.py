@@ -9,6 +9,7 @@ import json
 import logging
 import shutil
 import tarfile
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -230,6 +231,39 @@ class BackupManager:
 
         return True  # Default: include all files
 
+    def _open_tar_stream(self, backup_path: Path):
+        with backup_path.open("rb") as stream:
+            magic = stream.read(6)
+
+        if magic.startswith(b"\x1f\x8b"):
+            import gzip
+
+            return gzip.open(backup_path, "rb")
+        if magic.startswith(b"BZh"):
+            import bz2
+
+            return bz2.open(backup_path, "rb")
+        if magic.startswith(b"\xfd7zXZ\x00"):
+            import lzma
+
+            return lzma.open(backup_path, "rb")
+        return backup_path.open("rb")
+
+    def _extract_tar_backup(self, backup_path: Path, restore_to: Path) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging = Path(temp_dir) / "extracted"
+            staging.mkdir()
+            compressed_stream = self._open_tar_stream(backup_path)
+            try:
+                with tarfile.open(fileobj=compressed_stream, mode="r|") as tar:
+                    tar.extractall(staging, filter="data")
+                while compressed_stream.read(1024 * 1024):
+                    pass
+            finally:
+                compressed_stream.close()
+
+            shutil.copytree(staging, restore_to, dirs_exist_ok=True, symlinks=True)
+
     def list_backups(self) -> List[Dict[str, Any]]:
         """List available backups"""
         backups = []
@@ -286,8 +320,7 @@ class BackupManager:
                 # the archive path is caller-supplied, so members with
                 # absolute paths, ".." components or escaping links must
                 # never be written outside restore_to.
-                with tarfile.open(backup_path, "r:*") as tar:
-                    tar.extractall(restore_to, filter="data")
+                self._extract_tar_backup(backup_path, restore_to)
             else:
                 # Copy uncompressed backup
                 if backup_path.is_dir():
