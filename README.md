@@ -8,16 +8,11 @@
 
 # BLNCS – Bitcoin Lightning Network Control System
 
-## ⚡ 最新アップデート / Latest Updates
+## ⚡ 現状と変更履歴 / Current Status and History
 
-### 2025年10月 - システム回復機能と設定管理の大幅強化
-- **🔧 Lightning Network自動回復システム**: ノード障害、チャネル接続問題、ピア接続エラーを自動検知・回復
-- **⚙️ 設定管理システム**: 環境変数と設定ファイルによる構成管理
-- **🔌 Lightning API統合**: LND互換の包括的なAPI実装
-- **🌐 国際化システム**: gettextベースの国際化フレームワーク（翻訳カタログは同梱されていません）
-- **🧪 テスト環境改善**: pytest設定と自動テストスクリプト
+BLNCS の現行実装状況は [FEATURE-MAP.md](./FEATURE-MAP.md) を参照してください。そこには、実測済みの起動入口、失敗が確認されている入口、未検証の範囲が記録されています。リリース履歴は [CHANGELOG.md](./CHANGELOG.md)、個々の保守修正は Git のコミット履歴で確認してください。
 
-**詳細は [IMPROVEMENT_IMPLEMENTATION_REPORT.md](./IMPROVEMENT_IMPLEMENTATION_REPORT.md) を参照**
+`blncs/core/system_recovery.py` と `blncs/core/lightning_api.py` は内部モジュールです。現行の統合 CLI には `recovery` サブコマンドがなく、CLN 接続は現行コードでは未実装です。実 Lightning ノードでの自動回復は未検証です。
 
 ---
 
@@ -64,8 +59,8 @@ python blncs_main.py status
 - `blncs/api/unified_rest_api.py`: Flask REST API。`/health`や`/api/system/*`を公開し、CORSやHTTPS強制を設定ファイルで制御できます。
 - `blncs/gui/dashboard_gui.py`: Tkinterダッシュボード。RESTポーリングとWebSocket通知で運用状況を可視化します。
 - `blncs/gui/net_utils.py`: GUI用HTTP/WSユーティリティ。再試行設定とタイムアウトを一元管理します。
-- `blncs/core/system_recovery.py`: **🆕 Lightning Network自動回復システム**。ノード障害や接続問題を自動検知・回復します。
-- `blncs/core/lightning_api.py`: **🆕 統一Lightning API**。LND/CLN互換の包括的なAPIを提供します。
+- `blncs/core/system_recovery.py`: 内部の診断・回復フレームワーク。統合 CLI には公開されておらず、実 Lightning ノードでの自動回復は未検証です。
+- `blncs/core/lightning_api.py`: 内部の LND REST クライアント。CLN 接続は現行コードでは未実装です。
 - `blncs/core/config.py`: 設定管理。`config/` 配下のJSON設定ファイルと環境変数を読み込みます。
 - `config/`: JSON構成ファイル群。`BLNCS_ENV`環境変数で読み込むファイルを切り替えます。
 - `logs/` と `backups/`: ログとバックアップの出力先。アクセス権限は最小限に保ってください。
@@ -235,9 +230,6 @@ count_msg = _("Found %d item") if count == 1 else _("Found %d items") % count
 - バックアップ作成: `python blncs_main.py backup --create`
 - バックアップ一覧: `python blncs_main.py backup --list`
 - セキュリティ診断: `python blncs_main.py audit check`
-- **🆕 システム回復開始**: `python blncs_main.py recovery start` （Lightning Network自動監視・回復）
-- **🆕 システム診断**: `python blncs_main.py recovery diagnostics` （Lightningノード状態チェック）
-- **🆕 回復状態確認**: `python blncs_main.py recovery status` （回復履歴と統計情報）
 
 CLIの一部コマンドは `--auth-token` による認証を要求します。運用手順書でトークン配布と失効の管理プロセスを定義してください。
 
@@ -251,12 +243,7 @@ CLIの一部コマンドは `--auth-token` による認証を要求します。�
 ## 性能と安定性 / Performance and Reliability
 - REST APIは `_response_cache` によるLRUキャッシュを持ち、GETレスポンスの再利用で応答遅延を抑えます。
 - `blncs/gui/net_utils.py` のHTTPセッションはリトライとデフォルトタイムアウトを内包しており、通信断時に指数バックオフで再試行します。
-- **🆕 Lightning Network自動回復**: `blncs/core/system_recovery.py` がノード障害・チャネル問題・ピア接続エラーを自動検知し、以下の回復アクションを実行：
-  - Lightningノードの自動再起動
-  - ピア接続の再確立
-  - チャネル状態の検証と修復
-  - ブロックチェーン同期の確認
-  - 失敗した支払いのクリーンアップ
+- `blncs/core/system_recovery.py` には診断・回復アクションの内部フレームワークがありますが、統合 CLI/API からは公開されていません。Lightning ノード再起動や失敗した支払いのクリーンアップなど、一部の回復処理は環境依存またはプレースホルダであり、実ノードでの自動回復は未検証です。
 - `python blncs_main.py performance --stats` でCPUやメモリの簡易指標を取得できます。定期監視の上、閾値超過時はスケールアップまたはプロセス調整を行ってください。
 
 ## モニタリング / Monitoring
