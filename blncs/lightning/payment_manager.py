@@ -32,6 +32,13 @@ class PaymentRecord:
             self.created_at = time.time()
 
 
+def _validate_payment_numeric_fields(payment: PaymentRecord) -> None:
+    for field in ("amount", "fees"):
+        value = getattr(payment, field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"payment {field} must be an integer, got {value!r}")
+
+
 class PaymentManager:
     """支払い管理システム"""
 
@@ -55,7 +62,9 @@ class PaymentManager:
                     raise ValueError("payment state must be a JSON object")
                 for payment_hash, payment_data in data.items():
                     try:
-                        self.payments[payment_hash] = PaymentRecord(**payment_data)
+                        payment = PaymentRecord(**payment_data)
+                        _validate_payment_numeric_fields(payment)
+                        self.payments[payment_hash] = payment
                     except Exception as entry_error:
                         dropped_count += 1
                         logger.warning(
@@ -89,6 +98,7 @@ class PaymentManager:
 
     def add_payment(self, payment: PaymentRecord):
         """支払い記録追加"""
+        _validate_payment_numeric_fields(payment)
         self.payments[payment.payment_hash] = payment
         self.save_payments()
         logger.info(f"Added payment: {payment.payment_hash[:8]}...")
