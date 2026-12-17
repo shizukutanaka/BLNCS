@@ -213,6 +213,23 @@ class LightweightBackupManager:
         else:
             return archive_path
 
+    def _extract_tar_archive(self, backup_file: Path, target: Path, mode: str) -> None:
+        """Extract a tar archive only after it has been fully validated."""
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging = Path(temp_dir) / "extracted"
+            staging.mkdir()
+
+            # filter="data" (PEP 706): the backup path is caller-supplied,
+            # so reject members that would escape the target directory
+            # (absolute paths, "..", bad links).
+            with tarfile.open(backup_file, mode) as tar:
+                tar.extractall(staging, filter="data")
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(staging, target.parent, dirs_exist_ok=True, symlinks=True)
+
     def restore_backup(self, backup_path: str, target_path: str) -> bool:
         """Restore a backup file to the target path"""
         backup_file = Path(backup_path)
@@ -223,19 +240,9 @@ class LightweightBackupManager:
 
         try:
             if backup_file.suffixes == [".tar", ".gz"]:
-                # Extract tar.gz file
-                import tarfile
-
-                # filter="data" (PEP 706): the backup path is
-                # caller-supplied, so reject members that would escape
-                # the target directory (absolute paths, "..", bad links).
-                with tarfile.open(backup_file, "r:gz") as tar:
-                    tar.extractall(target.parent, filter="data")
+                self._extract_tar_archive(backup_file, target, "r:gz")
             elif backup_file.suffix == ".tar":
-                import tarfile
-
-                with tarfile.open(backup_file, "r:") as tar:
-                    tar.extractall(target.parent, filter="data")
+                self._extract_tar_archive(backup_file, target, "r:")
             elif backup_file.suffix == ".gz":
                 # Decompress gzipped file. Write to a sibling temporary
                 # file first: gzip errors are often detected only after
