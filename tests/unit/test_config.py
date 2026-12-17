@@ -11,7 +11,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from blncs.core.config import ConfigManager, LightningConfig, get_config, reset_config
+from blncs.core.config import (
+    ConfigManager,
+    ConfigurationError,
+    LightningConfig,
+    get_config,
+    reset_config,
+)
 
 
 class TestConfigManager(unittest.TestCase):
@@ -306,6 +312,67 @@ class TestConfigValidation(unittest.TestCase):
         self.assertTrue(
             any("Configuration section 'lightning'" in e for e in result["errors"])
         )
+
+    def test_import_rejects_list_valued_section_with_reason(self):
+        """Imported data must use the same structural validation as loaded files"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        with self.assertRaises(ConfigurationError) as raised:
+            config.import_configuration({"lightning": ["not", "object"]})
+
+        message = str(raised.exception)
+        self.assertIn("Configuration section 'lightning'", message)
+        self.assertIn("must be an object (dict)", message)
+        self.assertIn("got list", message)
+        self.assertNotIn("'list' object has no attribute 'items'", message)
+        self.assertEqual(config.lightning.network, "testnet")
+        self.assertIsInstance(config._raw_config["lightning"], dict)
+
+    def test_import_configuration_updates_and_saves_valid_data(self):
+        """A structurally valid import keeps the existing update-and-save behavior"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+        imported = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {
+                "network": "regtest",
+                "host": "imported.example",
+                "port": 10010,
+            },
+            "api": {"enabled": True, "port": 3100},
+        }
+
+        config.import_configuration(imported)
+
+        self.assertEqual(config.lightning.network, "regtest")
+        self.assertEqual(config.lightning.host, "imported.example")
+        self.assertEqual(config.lightning.port, 10010)
+        self.assertEqual(config.api.port, 3100)
+
+        with open(self.config_path) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["lightning"]["network"], "regtest")
+        self.assertEqual(saved["api"]["port"], 3100)
 
     def test_deeply_nested_config_is_rejected_before_recursive_processing(self):
         """Deep input must be rejected by depth validation, not RecursionError"""

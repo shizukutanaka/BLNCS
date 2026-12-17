@@ -1345,9 +1345,9 @@ class ConfigManager:
             else:
                 raise ConfigurationError("Invalid config data type")
 
-            # Validate imported data
-            if not isinstance(parsed_data, dict):
-                raise ConfigurationError("Imported configuration must be a dictionary")
+            # Validate imported data with the same structural checks used when
+            # loading configuration files, before any state is replaced.
+            parsed_data = self._validate_loaded_config_data(parsed_data)
 
             # Update configuration
             self._raw_config = parsed_data
