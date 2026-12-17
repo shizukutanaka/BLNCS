@@ -374,6 +374,240 @@ class TestConfigValidation(unittest.TestCase):
         self.assertEqual(saved["lightning"]["network"], "regtest")
         self.assertEqual(saved["api"]["port"], 3100)
 
+    def test_json_file_rejects_nonfinite_float_with_path_and_reason(self):
+        """JSON NaN must be rejected at the loading boundary, not accepted"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+            "security": {"rate_limit": float("nan")},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("security.rate_limit", config._load_error)
+        self.assertIn("must be a finite number", config._load_error)
+        self.assertIn("got nan", config._load_error)
+        self.assertEqual(config.security.rate_limit, 100)
+
+        result = config.validate_configuration_integrity()
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["checks"]["structure_valid"])
+        self.assertTrue(any("security.rate_limit" in e for e in result["errors"]))
+        self.assertTrue(any("must be a finite number" in e for e in result["errors"]))
+
+    def test_yaml_file_rejects_nonfinite_float_in_nested_list(self):
+        """YAML infinity must be rejected wherever it appears in config data"""
+        self.config_path = self.config_path.with_suffix(".yaml")
+        self.config_path.write_text(
+            "version: '2.0.0'\n"
+            "environment: test\n"
+            "lightning:\n"
+            "  network: testnet\n"
+            "  host: localhost\n"
+            "  port: 10009\n"
+            "api:\n"
+            "  enabled: true\n"
+            "  port: 3000\n"
+            "custom:\n"
+            "  nested:\n"
+            "    - limit: -.inf\n"
+        )
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("custom.nested[0].limit", config._load_error)
+        self.assertIn("must be a finite number", config._load_error)
+        self.assertIn("got -inf", config._load_error)
+
+    def test_yaml_file_rejects_nonfinite_float_in_set(self):
+        """YAML set values must not bypass the finite-number scan"""
+        self.config_path = self.config_path.with_suffix(".yaml")
+        self.config_path.write_text(
+            "version: '2.0.0'\n"
+            "environment: test\n"
+            "lightning:\n"
+            "  network: testnet\n"
+            "  host: localhost\n"
+            "  port: 10009\n"
+            "api:\n"
+            "  enabled: true\n"
+            "  port: 3000\n"
+            "custom: !!set\n"
+            "  ? .inf\n"
+        )
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNotNone(config._load_error)
+        self.assertIn("custom.<set-element>", config._load_error)
+        self.assertIn("must be a finite number", config._load_error)
+        self.assertIn("got inf", config._load_error)
+
+    def test_import_rejects_nonfinite_float_before_replacing_state(self):
+        """Imported non-finite values must not reach dataclasses or the saved file"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+            "security": {"rate_limit": 100},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+        imported = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {
+                "network": "regtest",
+                "host": "imported.example",
+                "port": 10010,
+            },
+            "api": {"enabled": True, "port": 3100},
+            "security": {"rate_limit": float("inf")},
+        }
+
+        with self.assertRaises(ConfigurationError) as raised:
+            config.import_configuration(imported)
+
+        message = str(raised.exception)
+        self.assertIn("security.rate_limit", message)
+        self.assertIn("must be a finite number", message)
+        self.assertIn("got inf", message)
+        self.assertEqual(config.lightning.network, "testnet")
+        self.assertEqual(config.api.port, 3000)
+        self.assertEqual(config.security.rate_limit, 100)
+
+        with open(self.config_path) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["lightning"]["network"], "testnet")
+        self.assertEqual(saved["security"]["rate_limit"], 100)
+
+    def test_import_rejects_nonfinite_float_inside_tuple(self):
+        """Direct dictionary imports must not hide non-finite values in tuples"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        with self.assertRaises(ConfigurationError) as raised:
+            config.import_configuration({"custom": {"items": (float("nan"),)}})
+
+        message = str(raised.exception)
+        self.assertIn("custom.items[0]", message)
+        self.assertIn("must be a finite number", message)
+        self.assertIn("got nan", message)
+        self.assertNotIn("custom", config._raw_config)
+
+    def test_import_yaml_string_rejects_nonfinite_float(self):
+        """The import parser must use the same finite-number validation as files"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        with self.assertRaises(ConfigurationError) as raised:
+            config.import_configuration(
+                "version: '2.0.0'\n"
+                "environment: test\n"
+                "cache:\n"
+                "  ttl: .nan\n",
+                format_type="yaml",
+            )
+
+        message = str(raised.exception)
+        self.assertIn("cache.ttl", message)
+        self.assertIn("must be a finite number", message)
+        self.assertIn("got nan", message)
+
+    def test_environment_override_rejects_nonfinite_float_with_reason(self):
+        """Environment overrides must not bypass the finite-number boundary"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        with patch.dict(os.environ, {"BLNCS_SECURITY_RATE_LIMIT": "nan"}):
+            with self.assertRaises(ConfigurationError) as raised:
+                ConfigManager(config_path=str(self.config_path), environment="test")
+
+        message = str(raised.exception)
+        self.assertIn("security.rate_limit", message)
+        self.assertIn("must be a finite number", message)
+        self.assertIn("got nan", message)
+
+    def test_set_rejects_nonfinite_float_before_mutating_state(self):
+        """The public mutation path must use the same finite-number validation"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+            "security": {"rate_limit": 100},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        with self.assertRaises(ConfigurationError) as raised:
+            config.set("security.rate_limit", float("inf"))
+
+        message = str(raised.exception)
+        self.assertIn("security.rate_limit", message)
+        self.assertIn("must be a finite number", message)
+        self.assertIn("got inf", message)
+        self.assertEqual(config.security.rate_limit, 100)
+        self.assertEqual(config.get("security.rate_limit"), 100)
+
+    def test_finite_floats_in_config_data_remain_accepted(self):
+        """Finite values must not be replaced or rejected by the new boundary check"""
+        config_data = {
+            "version": "2.0.0",
+            "environment": "test",
+            "lightning": {"network": "testnet", "host": "localhost", "port": 10009},
+            "api": {"enabled": True, "port": 3000},
+            "custom": {"threshold": 0.25, "nested": [{"limit": 1.5}]},
+        }
+
+        with open(self.config_path, "w") as f:
+            json.dump(config_data, f)
+
+        config = ConfigManager(config_path=str(self.config_path), environment="test")
+
+        self.assertIsNone(config._load_error)
+        self.assertEqual(config._raw_config["custom"]["threshold"], 0.25)
+        self.assertEqual(config._raw_config["custom"]["nested"][0]["limit"], 1.5)
+
     def test_deeply_nested_config_is_rejected_before_recursive_processing(self):
         """Deep input must be rejected by depth validation, not RecursionError"""
         nested = {}

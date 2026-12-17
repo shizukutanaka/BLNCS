@@ -1,139 +1,187 @@
-# BLNCS PaymentManager 要素値域検証レポート（第51波）
+# BLNCS 設定の非有限 float 拒否レポート（第56波）
 
-- レーン: `lane/blncs-payment-values`
-- 対象: BLNCS pristine main `b63e6ae`
+- レーン: `lane/blncs-config-nonfinite`
+- pristine 基点: `319fce292b739023d1054eaf3bf620db06392406`（main 先端 `319fce2`）
+- 実装・検証コミット: `30c3b6c4f321611774941e77f204dec9f8986b07`
 - 実施日: 2026-12-18
-- 実施範囲: BLNCS RSI 第2サイクル next_focus (1) の、`PaymentManager` が `PaymentRecord` の要素値域を検証せず、`amount=None` が統計処理で素の `TypeError` になる欠陥 1 件だけ
+- 実施範囲: `blncs/core/config.py` の設定読込・import・環境変数・public setter の検証、`tests/unit/test_config.py`、`REPORT.md`、`LANE-CHECKPOINT.md`
 
-## 1. 欠陥の再確認
+`30c3b6c4f321611774941e77f204dec9f8986b07` は REPORT.md 記録時点のブランチ先端であり、実装と回帰テストを含むコミットである。git の commit hash は commit 内容から計算されるため、REPORT.md 自体を同じ commit へ入れながらその commit の hash をファイル内へ固定することは構造上できない。最終的な報告コミット後の先端 hash はセッション終了報告に記す。
 
-pristine `b63e6ae` のまま probe を実行し、次を実測した。
+## 1. pristine での再現実測
 
-- `amount=None` の `PaymentRecord` が `add_payment` で受理され、`get_payment_stats()` が `TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'` になった。
-- `amount='10'` も受理され、統計が `TypeError: unsupported operand type(s) for +: 'int' and 'str'` になった。
-- `fees=None` / `fees='1'` も受理され、同じく統計の `sum` で素の `TypeError` になった。
-- `amount=nan` / `amount=inf` は例外なく受理され、統計の `total_sent_amount` が `nan` / `inf` になった。
-- `payments.json` の読込経路でも、`amount=None` の要素が drop 数 0 のまま `manager.payments` に入り、`get_payment_stats()` が同じ `TypeError` になった。
+pristine `319fce2` の `blncs/core/config.py` を `git show` から取得して別 module として load し、同一 probe を pristine module と修正後 module の両方へ実行した。さらに、pristine tree を `git archive` で一時展開し、今回追加した `tests/unit/test_config.py` だけを重ねて対象テストを実行した。
 
-先に回帰テストを追加し、pristine 実装のまま `tests/unit/test_state_loader_resilience.py` を実行した結果は `11 failed, 5 passed` だった。失敗は、不正な amount/fees を drop または拒否する追加テスト群で、いずれも pristine が値を受理したためだった。正常統計を固定するテストは pristine でも通った。
+pristine では次の経路で非有限 float が受理された。
 
-## 2. 修正内容
+| 経路 | 入力 | pristine の実測 |
+|---|---|---|
+| JSON ファイル | `security.rate_limit = NaN` | constructor が完了し、`_load_error` は `None`、`security.rate_limit` と `_raw_config` の両方が `nan` |
+| YAML ファイル | `custom.nested[0].limit = -.inf` | constructor が完了し、`_load_error` は `None`、raw config に `-inf` |
+| YAML ファイル | `custom` の `!!set` 要素 `.inf` | constructor が完了し、`_load_error` は `None` |
+| import（dict） | `security.rate_limit = inf` | `import_configuration` が受理し、dataclass と保存 JSON の両方が `inf` |
+| import（dict） | `custom.items = (nan,)` | tuple 内の `nan` が raw config に残った |
+| import（YAML 文字列） | `cache.ttl = .nan` | `cache.ttl` が `nan` になった |
+| 環境変数 | `BLNCS_SECURITY_RATE_LIMIT=nan` | constructor が完了し、`security.rate_limit` が `nan` |
+| public setter | `set("security.rate_limit", inf)` | 受理され、`security.rate_limit` が `inf` |
 
-`blncs/lightning/payment_manager.py` に `_validate_payment_numeric_fields` を追加し、現在の取り込み経路 2 箇所へ共通に配線した。
+有限値の control（`0.25` と nested `1.5`）は pristine・修正後の両方でそのまま受理された。
 
-1. `PaymentManager.load_payments`: `PaymentRecord(**payment_data)` 直後かつ `self.payments` へ入れる前に検証する。不正要素は既存の loader 隔離作法どおり drop し、warning に理由を残す。
-2. `PaymentManager.add_payment`: `self.payments` 変更と `save_payments` の前に検証する。不正要素は `ValueError` で拒否し、状態にも保存ファイルにも入れない。
-
-検証対象は、統計処理が実際に加算する `amount` と `fees` に限定した。両方とも `PaymentRecord` の宣言どおり整数であることを要求し、`bool` は整数へ黙って化けるため拒否する。`None`、文字列、float（有限・`nan`・`±inf` の区別なく）は整数契約外として拒否する。整数は Python の任意精度整数なので、巨大な整数同士の加算では `OverflowError` を出さない。有限 float まで受け入れる緩い数値検証にすると、巨大整数と float が混在した場合に統計の `sum` が `OverflowError: int too large to convert to float` になり得るため、宣言された int 契約で揃えた。
-
-`tests/unit/test_state_loader_resilience.py` には次を追加した。
-
-- JSON 読込で不正な amount/fees（`None`、文字列、bool、float、`nan`、`±inf`）だけを drop し、正常要素の統計を保つテスト
-- `add_payment` が同種の不正値を `ValueError` で拒否し、状態と保存ファイルを作らない parameterized 回帰テスト
-- 正常な succeeded/failed、payment/invoice の混在について統計結果全体を固定するテスト
-- 巨大整数 `10**1000` を拒否せず、統計でも `OverflowError` にならないことを固定するテスト
-
-テスト数は pristine 基点 319 件から 336 件へ 17 件増えた。既存テストの assertion 削除、skip 追加、mock による隠蔽はしていない。
-
-## 3. 負の確認
-
-修正後 probe で、direct add は次の理由つきエラーになった。いずれも `manager.payments` は空のまま、`payments.json` は作られなかった。
+回帰テストを pristine tree へ重ねた実行結果は次のとおりだった。
 
 ```text
-amount=None   -> ValueError: payment amount must be an integer, got None
-amount='10'   -> ValueError: payment amount must be an integer, got '10'
-amount=True   -> ValueError: payment amount must be an integer, got True
-amount=2.5    -> ValueError: payment amount must be an integer, got 2.5
-amount=nan    -> ValueError: payment amount must be an integer, got nan
-fees=None     -> ValueError: payment fees must be an integer, got None
-fees='1'      -> ValueError: payment fees must be an integer, got '1'
-fees=False    -> ValueError: payment fees must be an integer, got False
+8 failed, 24 passed in 0.55s
 ```
 
-JSON 読込で `amount=None` を含む要素は次の warning 理由付きで隔離され、正常要素だけが読み込まれた。
+失敗した 8 件は、JSON/YAML ファイル、YAML `!!set`、dict/YAML import、tuple、環境変数、public setter に対する非有限拒否テストだった。有限値 control を含む残り 24 件は通った。
+
+## 2. 非有限に正規の意味があるか
+
+`blncs` 内を `float("inf")`、`math.inf`、`isinf`、`infinite`、`unlimited` で調べた。見つかった `float("inf")` は performance profiler の最小値初期化、microservice gateway の最良時間初期化、distributed cache の TTL 比較 sentinel で、いずれも設定項目の意味ではなかった。`system_info` の infinite/unlimited は watch 回数・時間の CLI 説明で、BLNCS の設定ファイル項目として無限大を使う根拠ではなかった。
+
+したがって、非有限を例外的に許す設定項目は今回の対象から外さなかった。
+
+## 3. 修正内容
+
+`blncs/core/config.py` に `_validate_finite_float_values` を追加した。
+
+- `math.isfinite` で `float` の `nan`、`inf`、`-inf` を拒否する。有限値の置換や丸めはしない。
+- dict、list、tuple、set、frozenset を iterative に走査する。再帰しないため、検証自体が深い入力で `RecursionError` にならない。
+- 訪問済み container を id で記録し、共有構造や cyclic 構造で無限ループしない。
+- エラーには `security.rate_limit`、`custom.nested[0].limit`、`custom.items[0]` のような path と、実際の値 `nan` / `inf` / `-inf` を含める。
+
+この helper を次の入口へ配線した。
+
+1. `_validate_loaded_config_data`
+   - JSON/YAML ファイル読込と `import_configuration` の共通入口。第48波で import がこの共通検証を通るようになっていたため、非有限検査もここへ置いた。
+2. `_set_nested_value`
+   - 環境変数 override と public `set()` が共通して使う mutation 境界。ファイル/import だけではこの 2 経路が残るため、同じ helper で拒否する。
+
+ファイル読込では、従来の unparseable config と同じ fail-safe 構造を維持した。非有限を含むファイルデータは採用せず、`_raw_config` を空へ退避して dataclass は既定値のままにし、理由を warning・`_load_error`・`validate_configuration_integrity()` の error に残す。0 や既定値へ「値を書き換えて受理」するのではなく、その入力データ自体を拒否している。
+
+import と public setter では、状態変更や保存前に `ConfigurationError` を返す。環境変数 override では constructor から同じ理由つき `ConfigurationError` が出る。
+
+追加した回帰テストは 9 件である。
+
+- JSON ファイルの `NaN` が path・理由つきで拒否され、integrity check でも invalid になること
+- YAML nested list の `-.inf` が path・理由つきで拒否されること
+- YAML `!!set` の `.inf` が有限性走査を bypass しないこと
+- dict import の `inf` が dataclass・raw config・保存ファイルを置き換えないこと
+- tuple 内の `nan` が direct dict import で拒否されること
+- YAML 文字列 import の `.nan` が拒否されること
+- 環境変数 `nan` が拒否されること
+- public setter の `inf` が状態を変えずに拒否されること
+- 有限 float `0.25` / `1.5` がそのまま受理されること
+
+既存テストの assertion 削除、skip 追加、mock による失敗隠蔽はしていない。
+
+## 4. 修正後の実測
+
+修正後 probe の結果は次のとおりだった。
+
+| 経路 | 修正後の実測 |
+|---|---|
+| JSON ファイル `security.rate_limit = NaN` | 入力は採用されず、`_load_error` に `Configuration value 'security.rate_limit' must be a finite number, got nan`。dataclass は既定値 100 |
+| YAML ファイル nested `-.inf` | 入力は採用されず、`_load_error` に `custom.nested[0].limit` と `got -inf` |
+| import dict `security.rate_limit = inf` | `ConfigurationError: Import failed: Configuration value 'security.rate_limit' must be a finite number, got inf`。dataclass・保存ファイルは 100 のまま |
+| import dict tuple `nan` | `Configuration value 'custom.items[0]' must be a finite number, got nan`。`custom` は raw config に入らない |
+| import YAML `cache.ttl = .nan` | `Configuration value 'cache.ttl' must be a finite number, got nan`。`cache.ttl` は既定値 3600 のまま |
+| 環境変数 `nan` | constructor が `ConfigurationError: Configuration value 'security.rate_limit' must be a finite number, got nan` |
+| public setter `inf` | `ConfigurationError: Configuration value 'security.rate_limit' must be a finite number, got inf`。値は 100 のまま |
+| 有限 float control | `_load_error` は `None`、`0.25` と `1.5` がそのまま残る |
+
+## 5. 検証結果
+
+実行環境は指定どおり `~/workspace/tmp-work/blncs-venv/bin/python`（Python 3.12.3）を使った。全走時の `TMPDIR` は worktree 内 `.tmp-nonfinite-run` に向け、確認後に削除した。
+
+### 対象テスト（修正後）
 
 ```text
-Skipping invalid payment entry bad: payment amount must be an integer, got None
+TMPDIR=<worktree> ~/workspace/tmp-work/blncs-venv/bin/python -m pytest tests/unit/test_config.py -q
+32 passed in 0.37s
 ```
 
-JSON 数値 `1e999` は Python の `json` では `inf` になるが、同じく drop 数 1 で隔離され、空の統計が例外なく返った。正常な整数だけの payment/invoice/failed 混成データでは、pristine モジュールを `git show b63e6ae:blncs/lightning/payment_manager.py` から動的に読んで計算した統計と修正後の統計が完全一致した。
+### pristine 回帰確認
+
+pristine `319fce2` の archive へ今回の `tests/unit/test_config.py` を重ねた一時 tree で実行した。
 
 ```text
-pristine {'total_payments': 3, 'total_invoices': 1, 'total_sent': 2, 'total_sent_amount': 100, 'total_received_amount': 3, 'total_fees_paid': 2, 'success_rate': 0.5}
-current  {'total_payments': 3, 'total_invoices': 1, 'total_sent': 2, 'total_sent_amount': 100, 'total_received_amount': 3, 'total_fees_paid': 2, 'success_rate': 0.5}
-equal True
-```
-
-負の整数は引き続き受理される。`PaymentManager` 内の利用側は正値性を要求しておらず、正値・非負の制約は実コードから裏が取れなかったため、推測で値域を広げなかった。
-
-## 4. 修正後の検証
-
-実行環境は指示どおり `~/workspace/tmp-work/blncs-venv/bin/python`（Python 3.12.3）で、全走時の `TMPDIR` は worktree 内 `.tmp` に向けた。`.tmp` は確認後に削除した。
-
-### 対象テスト
-
-```text
-~/workspace/tmp-work/blncs-venv/bin/python -m pytest tests/unit/test_state_loader_resilience.py -q
-21 passed in 0.17s
+8 failed, 24 passed in 0.55s
 ```
 
 ### 構文確認
 
 ```text
-~/workspace/tmp-work/blncs-venv/bin/python -m py_compile blncs/lightning/payment_manager.py tests/unit/test_state_loader_resilience.py
+~/workspace/tmp-work/blncs-venv/bin/python -m py_compile blncs/core/config.py tests/unit/test_config.py
 py_compile-ok
 ```
 
 ### 全走
 
 ```text
-TMPDIR=<worktree>/.tmp ~/workspace/tmp-work/blncs-venv/bin/python -m pytest
-327 passed, 9 skipped, 879 warnings in 157.08s (0:02:37)
-exit 0
+TMPDIR=<worktree>/.tmp-nonfinite-run ~/workspace/tmp-work/blncs-venv/bin/python -m pytest
+336 passed, 9 skipped, 888 warnings in 121.90s (0:02:01)
+PYTEST_EXIT=0
 ```
 
 件数の比較:
 
 | 対象 | collected | passed | failed | skipped | 根拠 |
 |---|---:|---:|---:|---:|---|
-| pristine `b63e6ae` | 319 | 310 | 0 | 9 | レーン指示に記載された 2026-12-17 本体実測 |
-| 修正後 | 336 | 327 | 0 | 9 | このレーンで実行 |
+| pristine `319fce2` | 336 | 327 | 0 | 9 | レーン指示の基点件数と skip 内訳 |
+| 修正後 | 345 | 336 | 0 | 9 | このレーンで実行 |
 
-失敗集合は修正後も空だった。テスト件数は追加した 17 件分だけ増えており、319 件の基点から減っていない。skip 9 件は従来どおり `tests/test_unified_comprehensive.py` の 9 件で、`IMPORTS_OK` ゲートによるものだった。現行 tree では少なくとも `blncs.core.simple_error_handler` と `blncs.core.unified_config` が存在せず、これらは今回の対象外の legacy/unified カバレッジ穴である。skip を合格として数えていない。
+追加した 9 件分だけ collected が 336 から 345 へ増え、failed は 0 のままだった。skip 9 件は従来の legacy/unified カバレッジ穴で、合格として数えていない。
 
-全走 summary の後に、既存の background cleanup 由来と見える `ValueError: I/O operation on closed file` の logging error が 2 件出力された。pytest の exit は 0 で、今回変更した payment manager 外の shutdown 出力であり、このレーンでは切り分け・修正していない。
+全走 summary の後に、既存の background cleanup 由来の `ValueError: I/O operation on closed file` logging error が `unified_security` と `unified_performance` から 1 件ずつ出力された。pytest exit は 0 で、今回変更した config の外にある shutdown 出力なので、このレーンでは修正していない。
 
-## 5. 選ばなかった案と理由
+### 補助確認
 
-- 有限な int/float を広く受理する案: `PaymentRecord` の宣言は `amount: int` / `fees: int` であり、float を残すと巨大整数との混在加算で素の `OverflowError` が残るため選ばなかった。
-- `get_payment_stats` 内で `TypeError` / `OverflowError` を捕まえて文言だけ変える案: 不正要素が永続化・メモリ内 state に入る構造が残り、症状処理に留まるため選ばなかった。
-- `load_payments` だけで検証する案: direct add 経路が残り、分岐した経路の片方だけ守る形になるため選ばなかった。
-- `PaymentRecord.__post_init__` だけで検証する案: 生成後に mutable なフィールドを書き換えて `add_payment` へ渡す経路を弾けず、また dataclass を PaymentManager 外で組み立てる利用まで巻き込むため選ばなかった。今回は manager の取り込み境界で検証した。
-- amount/fees の正値・非負制約、status/type の enum 化、文字列・時刻フィールドまで含めた全 schema 化: 今回実証された統計欠陥を直すために必要な consumer 要件を超え、指示の「推測で広げない」に反するため選ばなかった。
-- `InvoiceManager` 側の同型検証: next_focus の他項目・別 manager であり、今回の 1 件の範囲外なので触らなかった。
-- README、公開仕様、配布設定、バージョン番号の変更: 今回の実装に不要であり、約束変更・配布設定・バージョン番号に触れない指示に反するため行わなかった。
+- `git diff --check 319fce2..HEAD`: 出力なし。
+- `.github/workflows/` は既存ファイルがあり、今回作成も変更もしていない。
+- `black --check` は pristine 時点でも `blncs/core/config.py` と `tests/unit/test_config.py` の両方が reformat 対象だった。`flake8` も pristine 時点から多数の既存違反があるため、今回の完了ゲートには使わなかった。依存追加はしていない。
 
-## 6. 暗黙の不変条件
+## 6. 選ばなかった案と理由
 
-- 正常な整数 amount/fees を持つ要素の追加、保存、読込、統計結果は変えない。
-- loader は従来どおり壊れた要素だけを隔離し、正常要素を落とさない。
-- 不正要素を拒否する前に `manager.payments` や `payments.json` を変更しない。
-- status/type の意味論、payment/invoice の分類、success_rate の計算式は変えない。
-- 負の整数を受理する挙動は変えない（正値性は今回の実コード調査では裏が取れなかった）。
-- `.github/workflows/` は作らない。CI 定義や配布・デプロイ設定、バージョン番号には触れない。
-- テストの弱体化（assertion 削除、skip 追加、mock での失敗隠蔽）はしない。
+- 非有限を 0・最大値・既定値へ黙って置き換える案: 指示で禁止されており、設定の意味を失うため選ばなかった。
+- `rate_limit` など既知項目だけを個別検査する案: unknown/custom 設定や nested container に同じ欠陥が残るため選ばなかった。現行コードにも無限大を正当な意味として使う設定項目は見つからなかった。
+- ファイル読込で constructor を必ず例外終了させる案: 第48波以前からある unparseable config の fail-safe 契約（既定値へ退避し、`_load_error` と integrity error に理由を残す）を変えるため選ばなかった。データ自体は採用せず、理由つきで拒否する現行形に留めた。
+- dict/list だけを走査する案: direct dict import の tuple、YAML `!!set` の set を抜け道として残すため選ばなかった。
+- dataclass の `__setattr__` まで変更する案: `config.security.rate_limit = nan` のような直接代入まで防げる一方、全 dataclass 代入の挙動を変える広い変更になり、今回のファイル/import 境界を超えるため選ばなかった。
+- mapping key の型まで含めた schema 検証へ拡大する案: 非有限な「値」の欠陥とは別の構造検証であり、既存の key 型ポリシーを推測で変えるため選ばなかった。
+- backup、PaymentManager、REST API Origin、README の backup コマンド例への変更: 今回の対象外として明示されているため触らなかった。
 
-## 7. ループへの還元
+## 7. 暗黙の不変条件
 
-- P-02 の再発確認点として、container/entry の形を rescue するだけでは不十分で、集計に入るフィールドの型・有限性を入口で検証する必要があることを再確認した。
-- JSON state と direct add の両方がある対象では、片方の reader だけでなく全取り込み経路に同じ検証を通す必要がある。
-- Python では `bool` が `int` の subclass なので、整数契約の検証では明示的に除外しないと `true` が 1 へ化ける。
-- JSON 上は有限に見える `1e999` でも Python の float では `inf` になるため、非有限値の probe はリテラル overflow も使うとよい。
-- int/float を混ぜて受けると、個々の値が有限でも統計時に `OverflowError` へ到達し得る。整数契約のフィールドは float を「有限だから正常」とみなさず、宣言型で揃える方が安全だった。
+- 正常な有限値の読込、import、環境変数 override、public setter、保存、意味は変えない。
+- 非有限値は別値へ置き換えず、path と理由つきで拒否する。
+- import の検証失敗時には dataclass、raw config、保存ファイルを先に書き換えない。
+- public setter の検証失敗時には既存値を書き換えない。
+- ファイル読込の fail-safe 構造は変えない。不正ファイルデータは採用しないが、理由を `_load_error` と integrity check に残す。
+- 既存の構造検証（root object、section object、深さ・循環制限）の意味は変えない。
+- 依存追加、バージョン変更、README/公開仕様の変更、`.github/workflows/` の新規作成はしない。
 
-## 8. 未検証の範囲
+## 8. 自己レビュー
 
-- 実 Lightning Network ノードや本番サービスへの接続確認は実施していない。
-- コンテナ・systemd・Kubernetes などへの実デプロイ確認は実施していない。
-- `PaymentRecord` の文字列フィールドや `created_at` / `settled_at` に対する list/search/sort の probe は、今回の統計欠陥の実証範囲外として実施・変更していない。
-- next_focus の残り（backup 生成物の権限、Origin 未検査、設定の非有限 float、README の backup コマンド例）には触れていない。
+- helper は scalar の非有限値を見つけた時点で `ConfigurationError` を返し、値の正規化やコピーを行わない。有限入力の object identity や内容を変えない。
+- container 走査は iterative で、共有構造を二度走らず、cyclic 構造でも停止する。dict/list の cyclic input は既存の `_validate_config_nesting` が先に拒否する。
+- import は検証後に `_raw_config` を置き換えているため、非有限で失敗した入力が部分適用されないことをテストで固定した。
+- YAML `!!set` は順序を持たないため、エラー path は個別 key を偽って推測せず `<set-element>` とした。原因値自体は `got inf` の部分で特定できる。
+- 検査対象は Python の `float` に限定した。`Decimal('NaN')` など別数値型は JSON/YAML の通常読込では生成されず、今回の「非有限 float」の範囲外である。
+- mapping key は設定項目名であって数値設定値ではないため、今回の走査対象に入れていない。key 型全体の schema は別問題である。
+- `config.security.rate_limit = float("nan")` のような dataclass 属性への直接代入は、公開 setter を介さない内部操作であり、今回の境界では防いでいない。これを防ぐには dataclass 全体の代入契約を変える必要がある。
+- `restore_from_backup` は backup 機能として今回の対象外であり触っていない。restore 後の `reload()` はファイル読込検証を通るが、backup ファイルの copy 自体の扱いは本レーンでは検証・変更していない。
+
+## 9. ループへの還元
+
+- 分類: P-02（値域検証の欠落）。構造検証を通っても、数値として意味を持たない `nan` / `±inf` が設定値として残る事例だった。
+- 再発点検: 入力境界を検査するときは、file/import だけでなく、environment override と public mutation helper も列挙する。JSON/YAML の表現だけでなく、direct dict import にだけ現れる tuple/set 系 container も probe 対象にする。
+- 再発点検: JSON では `NaN` / `Infinity` のほか、有限に見える `1e999` が Python では `inf` になり得る。YAML では `.nan`、`.inf`、`-.inf`、`!!set` を使うと parser 実装経路の抜けを見つけやすい。
+- 再発点検: 「有限な数値か」と「宣言された型か」は別の検査である。今回は設定値一般の有限性だけを扱い、各項目の int/str/bool schema までは推測で広げなかった。
+- 次の種候補: dataclass 属性への直接代入を公開契約とみなすか、backup restore が不正ファイルを copy してから reload する挙動を backup レーンでどう扱うかは、それぞれ別スコープとして本体側で判断する価値がある。
+
+## 10. 未検証の範囲
+
+- 実 Lightning Network ノード、本番サービス、コンテナ、systemd、Kubernetes への接続・デプロイ確認はしていない。
+- `security.rate_limit` を含む各設定項目の downstream consumer への実運用影響は、unit test と probe を超えて確認していない。
+- backup、REST API Origin、README backup コマンド例など、明示的に対象外とされた残件には触れていない。

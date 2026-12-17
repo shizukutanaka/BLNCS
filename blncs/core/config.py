@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -375,7 +376,45 @@ class ConfigManager:
                     f"got {type(data[section]).__name__}"
                 )
 
+        cls._validate_finite_float_values(data)
+
         return data
+
+    @classmethod
+    def _validate_finite_float_values(cls, data: Any, root_path: str = ""):
+        """Reject NaN and infinities anywhere in configuration data."""
+        stack = [(data, root_path)]
+        visited_containers = set()
+
+        while stack:
+            value, path = stack.pop()
+
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ConfigurationError(
+                    f"Configuration value '{path}' must be a finite number, "
+                    f"got {value}"
+                )
+
+            if not isinstance(value, (dict, list, tuple, set, frozenset)):
+                continue
+
+            container_id = id(value)
+            if container_id in visited_containers:
+                continue
+            visited_containers.add(container_id)
+
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    key_path = str(key)
+                    child_path = f"{path}.{key_path}" if path else key_path
+                    stack.append((child, child_path))
+            elif isinstance(value, (list, tuple)):
+                for index, child in enumerate(value):
+                    stack.append((child, f"{path}[{index}]"))
+            else:
+                element_path = f"{path}.<set-element>" if path else "<set-element>"
+                for child in value:
+                    stack.append((child, element_path))
 
     @classmethod
     def _validate_config_nesting(cls, data: Dict[str, Any]):
@@ -546,6 +585,8 @@ class ConfigManager:
         keys = path.split(".")
         if len(keys) < 2:
             return
+
+        self._validate_finite_float_values(value, path)
 
         section = keys[0]
         field_path = keys[1:]
