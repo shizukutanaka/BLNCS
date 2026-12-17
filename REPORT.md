@@ -1,108 +1,139 @@
-# BLNCS import_configuration 構造検証レポート（第48波）
+# BLNCS PaymentManager 要素値域検証レポート（第51波）
 
-- レーン: `lane/blncs-import-validate`
-- 対象: BLNCS pristine main `df8bb46`
-- 実施日: 2026-12-17
-- 実施範囲: 第43波 REPORT.md の P-04 として実測された、`import_configuration` がファイル読込と同じ構造検証を通らない欠陥 1 件だけ
+- レーン: `lane/blncs-payment-values`
+- 対象: BLNCS pristine main `b63e6ae`
+- 実施日: 2026-12-18
+- 実施範囲: BLNCS RSI 第2サイクル next_focus (1) の、`PaymentManager` が `PaymentRecord` の要素値域を検証せず、`amount=None` が統計処理で素の `TypeError` になる欠陥 1 件だけ
 
 ## 1. 欠陥の再確認
 
-pristine `df8bb46` で次の probe を実行し、欠陥を再現した。
+pristine `b63e6ae` のまま probe を実行し、次を実測した。
 
-```python
-config.import_configuration({'lightning': ['not', 'object']}, format_type='json')
-```
+- `amount=None` の `PaymentRecord` が `add_payment` で受理され、`get_payment_stats()` が `TypeError: unsupported operand type(s) for +: 'int' and 'NoneType'` になった。
+- `amount='10'` も受理され、統計が `TypeError: unsupported operand type(s) for +: 'int' and 'str'` になった。
+- `fees=None` / `fees='1'` も受理され、同じく統計の `sum` で素の `TypeError` になった。
+- `amount=nan` / `amount=inf` は例外なく受理され、統計の `total_sent_amount` が `nan` / `inf` になった。
+- `payments.json` の読込経路でも、`amount=None` の要素が drop 数 0 のまま `manager.payments` に入り、`get_payment_stats()` が同じ `TypeError` になった。
 
-pristine の実際の例外は次のとおりだった。
-
-```text
-ConfigurationError: Import failed: 'list' object has no attribute 'items'
-```
-
-これは、import された `lightning` セクションが dict かどうかを検証せず、`_update_dataclass(..., data)` の `data.items()` まで進んでいたためである。利用者から見ると、入力のどこが不正か分からない内部エラーだった。
-
-先に回帰テストを追加し、修正前に `tests/unit/test_config.py` を実行した結果は `1 failed, 22 passed` だった。失敗したのは追加した不正構造 import のテストで、同じ pristine の内部エラー文言を示した。
+先に回帰テストを追加し、pristine 実装のまま `tests/unit/test_state_loader_resilience.py` を実行した結果は `11 failed, 5 passed` だった。失敗は、不正な amount/fees を drop または拒否する追加テスト群で、いずれも pristine が値を受理したためだった。正常統計を固定するテストは pristine でも通った。
 
 ## 2. 修正内容
 
-`blncs/core/config.py` の `ConfigManager.import_configuration` を変更し、parse 直後かつ `_raw_config` 差し替え前に、ファイル読込と同じ `_validate_loaded_config_data` を通すようにした。
+`blncs/lightning/payment_manager.py` に `_validate_payment_numeric_fields` を追加し、現在の取り込み経路 2 箇所へ共通に配線した。
 
-これにより、import でもファイル読込と同じく次の構造検証が効く。
+1. `PaymentManager.load_payments`: `PaymentRecord(**payment_data)` 直後かつ `self.payments` へ入れる前に検証する。不正要素は既存の loader 隔離作法どおり drop し、warning に理由を残す。
+2. `PaymentManager.add_payment`: `self.payments` 変更と `save_payments` の前に検証する。不正要素は `ValueError` で拒否し、状態にも保存ファイルにも入れない。
 
-- root が object/dict であること
-- 既知の設定セクションが object/dict であること
-- 循環参照がないこと
-- ネスト深さが上限以内であること
+検証対象は、統計処理が実際に加算する `amount` と `fees` に限定した。両方とも `PaymentRecord` の宣言どおり整数であることを要求し、`bool` は整数へ黙って化けるため拒否する。`None`、文字列、float（有限・`nan`・`±inf` の区別なく）は整数契約外として拒否する。整数は Python の任意精度整数なので、巨大な整数同士の加算では `OverflowError` を出さない。有限 float まで受け入れる緩い数値検証にすると、巨大整数と float が混在した場合に統計の `sum` が `OverflowError: int too large to convert to float` になり得るため、宣言された int 契約で揃えた。
 
-`tests/unit/test_config.py` には次の 2 件を追加した。
+`tests/unit/test_state_loader_resilience.py` には次を追加した。
 
-1. `lightning` が list の import を、理由の分かる `ConfigurationError` で拒否し、既存 state が置き換えられていないことを確認する回帰テスト
-2. 正常な dict import が従来どおり dataclass へ反映され、保存されることを確認するテスト
+- JSON 読込で不正な amount/fees（`None`、文字列、bool、float、`nan`、`±inf`）だけを drop し、正常要素の統計を保つテスト
+- `add_payment` が同種の不正値を `ValueError` で拒否し、状態と保存ファイルを作らない parameterized 回帰テスト
+- 正常な succeeded/failed、payment/invoice の混在について統計結果全体を固定するテスト
+- 巨大整数 `10**1000` を拒否せず、統計でも `OverflowError` にならないことを固定するテスト
 
-import 後の意味論（`_raw_config` を import データへ差し替え、dataclass を更新し、検証して保存する従来の流れ）、format 自動判定、JSON/YAML の扱いは変えていない。
+テスト数は pristine 基点 319 件から 336 件へ 17 件増えた。既存テストの assertion 削除、skip 追加、mock による隠蔽はしていない。
 
 ## 3. 負の確認
 
-修正後に probe を実行し、`{'lightning': ['not', 'object']}` の import は次の理由付きエラーになった。
+修正後 probe で、direct add は次の理由つきエラーになった。いずれも `manager.payments` は空のまま、`payments.json` は作られなかった。
 
 ```text
-ConfigurationError: Import failed: Configuration section 'lightning' must be an object (dict), got list
+amount=None   -> ValueError: payment amount must be an integer, got None
+amount='10'   -> ValueError: payment amount must be an integer, got '10'
+amount=True   -> ValueError: payment amount must be an integer, got True
+amount=2.5    -> ValueError: payment amount must be an integer, got 2.5
+amount=nan    -> ValueError: payment amount must be an integer, got nan
+fees=None     -> ValueError: payment fees must be an integer, got None
+fees='1'      -> ValueError: payment fees must be an integer, got '1'
+fees=False    -> ValueError: payment fees must be an integer, got False
 ```
 
-同じ probe で、拒否後も `config.lightning.network` は `testnet` のまま、`config._raw_config['lightning']` は dict のままだった。JSON 文字列での不正 import では、保存先ファイル内容も変わっていないことを確認した。
+JSON 読込で `amount=None` を含む要素は次の warning 理由付きで隔離され、正常要素だけが読み込まれた。
 
-追加 probe では、文字列入力の root list が `Configuration root must be an object (dict), got list`、過度に深い入力が `maximum supported depth`、循環 YAML alias が `circular reference` で拒否されることを確認した。direct input として list 自体を渡す場合は、従来どおり型チェックで `Invalid config data type` になる。
+```text
+Skipping invalid payment entry bad: payment amount must be an integer, got None
+```
+
+JSON 数値 `1e999` は Python の `json` では `inf` になるが、同じく drop 数 1 で隔離され、空の統計が例外なく返った。正常な整数だけの payment/invoice/failed 混成データでは、pristine モジュールを `git show b63e6ae:blncs/lightning/payment_manager.py` から動的に読んで計算した統計と修正後の統計が完全一致した。
+
+```text
+pristine {'total_payments': 3, 'total_invoices': 1, 'total_sent': 2, 'total_sent_amount': 100, 'total_received_amount': 3, 'total_fees_paid': 2, 'success_rate': 0.5}
+current  {'total_payments': 3, 'total_invoices': 1, 'total_sent': 2, 'total_sent_amount': 100, 'total_received_amount': 3, 'total_fees_paid': 2, 'success_rate': 0.5}
+equal True
+```
+
+負の整数は引き続き受理される。`PaymentManager` 内の利用側は正値性を要求しておらず、正値・非負の制約は実コードから裏が取れなかったため、推測で値域を広げなかった。
 
 ## 4. 修正後の検証
 
-実行環境は指示どおり `~/workspace/tmp-work/blncs-venv/bin/python`（Python 3.12.3）で、`TMPDIR` は worktree 内 `.tmp` に向けた。
+実行環境は指示どおり `~/workspace/tmp-work/blncs-venv/bin/python`（Python 3.12.3）で、全走時の `TMPDIR` は worktree 内 `.tmp` に向けた。`.tmp` は確認後に削除した。
 
-### 個別テスト
+### 対象テスト
 
 ```text
-TMPDIR=<worktree>/.tmp ~/workspace/tmp-work/blncs-venv/bin/python -m pytest tests/unit/test_config.py -q
-23 passed in 0.68s
+~/workspace/tmp-work/blncs-venv/bin/python -m pytest tests/unit/test_state_loader_resilience.py -q
+21 passed in 0.17s
 ```
-
-これには、追加した不正構造 import の回帰テストと、正常 import の更新・保存テストが含まれる。
 
 ### 構文確認
 
 ```text
-~/workspace/tmp-work/blncs-venv/bin/python -m py_compile blncs/core/config.py tests/unit/test_config.py
+~/workspace/tmp-work/blncs-venv/bin/python -m py_compile blncs/lightning/payment_manager.py tests/unit/test_state_loader_resilience.py
 py_compile-ok
 ```
 
-### 全走比較
+### 全走
 
-pristine 全走は変更着手前に起動し、修正後全走と同じ入口 `python -m pytest` を使った。
+```text
+TMPDIR=<worktree>/.tmp ~/workspace/tmp-work/blncs-venv/bin/python -m pytest
+327 passed, 9 skipped, 879 warnings in 157.08s (0:02:37)
+exit 0
+```
 
-| 対象 | collected | passed | failed | skipped | warnings | time | exit |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| pristine `df8bb46` | 317 | 308 | 0 | 9 | 819 | 159.41s | 0 |
-| 修正後 | 319 | 310 | 0 | 9 | 825 | 84.20s | 0 |
+件数の比較:
 
-失敗集合は両方とも空であり、修正後も空のままだった。テスト件数は追加した 2 件分だけ増えており、減っていない。skip 数は 9 件で変わっていない。
+| 対象 | collected | passed | failed | skipped | 根拠 |
+|---|---:|---:|---:|---:|---|
+| pristine `b63e6ae` | 319 | 310 | 0 | 9 | レーン指示に記載された 2026-12-17 本体実測 |
+| 修正後 | 336 | 327 | 0 | 9 | このレーンで実行 |
+
+失敗集合は修正後も空だった。テスト件数は追加した 17 件分だけ増えており、319 件の基点から減っていない。skip 9 件は従来どおり `tests/test_unified_comprehensive.py` の 9 件で、`IMPORTS_OK` ゲートによるものだった。現行 tree では少なくとも `blncs.core.simple_error_handler` と `blncs.core.unified_config` が存在せず、これらは今回の対象外の legacy/unified カバレッジ穴である。skip を合格として数えていない。
+
+全走 summary の後に、既存の background cleanup 由来と見える `ValueError: I/O operation on closed file` の logging error が 2 件出力された。pytest の exit は 0 で、今回変更した payment manager 外の shutdown 出力であり、このレーンでは切り分け・修正していない。
 
 ## 5. 選ばなかった案と理由
 
-- `AttributeError` を捕まえて文言だけ翻訳する案: 内部エラーの表示は改善されても、不正データが `_raw_config` へ入ってから失敗する構造は残るため選ばなかった。
-- import 専用の構造検証を新たに書く案: ファイル読込用 `_validate_loaded_config_data` と重複し、今後片方だけ直るリスクがあるため選ばなかった。
-- import の意味論をマージへ変える案、または置き換え意味論を再設計する案: 今回の欠陥は構造検証欠落であり、意味論変更は指示範囲外のため選ばなかった。
+- 有限な int/float を広く受理する案: `PaymentRecord` の宣言は `amount: int` / `fees: int` であり、float を残すと巨大整数との混在加算で素の `OverflowError` が残るため選ばなかった。
+- `get_payment_stats` 内で `TypeError` / `OverflowError` を捕まえて文言だけ変える案: 不正要素が永続化・メモリ内 state に入る構造が残り、症状処理に留まるため選ばなかった。
+- `load_payments` だけで検証する案: direct add 経路が残り、分岐した経路の片方だけ守る形になるため選ばなかった。
+- `PaymentRecord.__post_init__` だけで検証する案: 生成後に mutable なフィールドを書き換えて `add_payment` へ渡す経路を弾けず、また dataclass を PaymentManager 外で組み立てる利用まで巻き込むため選ばなかった。今回は manager の取り込み境界で検証した。
+- amount/fees の正値・非負制約、status/type の enum 化、文字列・時刻フィールドまで含めた全 schema 化: 今回実証された統計欠陥を直すために必要な consumer 要件を超え、指示の「推測で広げない」に反するため選ばなかった。
+- `InvoiceManager` 側の同型検証: next_focus の他項目・別 manager であり、今回の 1 件の範囲外なので触らなかった。
 - README、公開仕様、配布設定、バージョン番号の変更: 今回の実装に不要であり、約束変更・配布設定・バージョン番号に触れない指示に反するため行わなかった。
 
 ## 6. 暗黙の不変条件
 
-- 正常な import は従来どおり、import データを現在設定へ反映して保存する。
-- JSON/YAML の format 判定と `auto` の挙動は変えない。
-- `import_configuration` の入力型制約（dict または文字列）は変えない。
-- 不正構造の拒否前に現在の設定 state や保存先ファイルを壊さない。
-- ファイル読込と import で構造検証の基準を共有する。
+- 正常な整数 amount/fees を持つ要素の追加、保存、読込、統計結果は変えない。
+- loader は従来どおり壊れた要素だけを隔離し、正常要素を落とさない。
+- 不正要素を拒否する前に `manager.payments` や `payments.json` を変更しない。
+- status/type の意味論、payment/invoice の分類、success_rate の計算式は変えない。
+- 負の整数を受理する挙動は変えない（正値性は今回の実コード調査では裏が取れなかった）。
 - `.github/workflows/` は作らない。CI 定義や配布・デプロイ設定、バージョン番号には触れない。
 - テストの弱体化（assertion 削除、skip 追加、mock での失敗隠蔽）はしない。
 
-## 7. 未検証の範囲
+## 7. ループへの還元
+
+- P-02 の再発確認点として、container/entry の形を rescue するだけでは不十分で、集計に入るフィールドの型・有限性を入口で検証する必要があることを再確認した。
+- JSON state と direct add の両方がある対象では、片方の reader だけでなく全取り込み経路に同じ検証を通す必要がある。
+- Python では `bool` が `int` の subclass なので、整数契約の検証では明示的に除外しないと `true` が 1 へ化ける。
+- JSON 上は有限に見える `1e999` でも Python の float では `inf` になるため、非有限値の probe はリテラル overflow も使うとよい。
+- int/float を混ぜて受けると、個々の値が有限でも統計時に `OverflowError` へ到達し得る。整数契約のフィールドは float を「有限だから正常」とみなさず、宣言型で揃える方が安全だった。
+
+## 8. 未検証の範囲
 
 - 実 Lightning Network ノードや本番サービスへの接続確認は実施していない。
 - コンテナ・systemd・Kubernetes などへの実デプロイ確認は実施していない。
-- 上記以外で今回変更していない next_focus の項目（PaymentManager の要素値域、生成物の権限、Origin、非有限 float、README のコマンド例）は、このレーンでは検証・修正していない。
+- `PaymentRecord` の文字列フィールドや `created_at` / `settled_at` に対する list/search/sort の probe は、今回の統計欠陥の実証範囲外として実施・変更していない。
+- next_focus の残り（backup 生成物の権限、Origin 未検査、設定の非有限 float、README の backup コマンド例）には触れていない。

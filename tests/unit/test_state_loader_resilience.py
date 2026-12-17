@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from blncs.core.disaster_recovery import DisasterRecoverySystem
 from blncs.lightning.invoice_manager import InvoiceManager
 from blncs.lightning.payment_manager import PaymentManager, PaymentRecord
@@ -133,3 +135,135 @@ def test_disaster_recovery_metadata_loader_skips_bad_entry_and_loads_valid_entry
     assert [backup.backup_id for backup in system.list_backups()] == ["valid"]
     assert system.dropped_entry_count == 1
     assert system._load_metadata() == 1
+
+
+def _payment_entry(payment_hash, amount=10, fees=0):
+    return {
+        "payment_hash": payment_hash,
+        "payment_request": f"ln{payment_hash}",
+        "amount": amount,
+        "status": "succeeded",
+        "type": "payment",
+        "memo": "",
+        "fees": fees,
+        "created_at": 1.0,
+        "settled_at": 2.0,
+    }
+
+
+def test_payment_loader_drops_invalid_numeric_values(tmp_path):
+    data_dir = tmp_path / "payments"
+    data_dir.mkdir()
+    entries = {
+        "validhash": _payment_entry("validhash", amount=10, fees=1),
+        "amount-none": _payment_entry("amount-none", amount=None),
+        "amount-string": _payment_entry("amount-string", amount="10"),
+        "amount-nan": _payment_entry("amount-nan", amount=float("nan")),
+        "amount-inf": _payment_entry("amount-inf", amount=float("inf")),
+        "amount-bool": _payment_entry("amount-bool", amount=True),
+        "amount-float": _payment_entry("amount-float", amount=2.5),
+        "fees-none": _payment_entry("fees-none", fees=None),
+        "fees-string": _payment_entry("fees-string", fees="1"),
+        "fees-nan": _payment_entry("fees-nan", fees=float("nan")),
+        "fees-inf": _payment_entry("fees-inf", fees=float("inf")),
+        "fees-bool": _payment_entry("fees-bool", fees=False),
+        "fees-float": _payment_entry("fees-float", fees=0.5),
+    }
+    (data_dir / "payments.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    manager = PaymentManager(str(data_dir))
+
+    assert set(manager.payments) == {"validhash"}
+    assert manager.dropped_entry_count == 12
+    assert manager.get_payment_stats()["total_sent_amount"] == 10
+    assert manager.get_payment_stats()["total_fees_paid"] == 1
+
+
+@pytest.mark.parametrize("field", ["amount", "fees"])
+@pytest.mark.parametrize(
+    "value",
+    [None, "10", True, 2.5, float("nan"), float("inf"), float("-inf")],
+)
+def test_payment_manager_rejects_invalid_numeric_values_on_add(tmp_path, field, value):
+    manager = PaymentManager(str(tmp_path))
+    payment = PaymentRecord(
+        payment_hash="validhash",
+        payment_request="lnvalid",
+        amount=10,
+        status="succeeded",
+        type="payment",
+        fees=1,
+        created_at=1.0,
+    )
+    setattr(payment, field, value)
+
+    with pytest.raises(ValueError, match=field):
+        manager.add_payment(payment)
+
+    assert "validhash" not in manager.payments
+    assert not (tmp_path / "payments.json").exists()
+
+
+def test_payment_manager_preserves_valid_numeric_stats(tmp_path):
+    manager = PaymentManager(str(tmp_path))
+    manager.add_payment(
+        PaymentRecord(
+            payment_hash="paymenthash",
+            payment_request="lnpayment",
+            amount=100,
+            status="succeeded",
+            type="payment",
+            fees=2,
+            created_at=1.0,
+        )
+    )
+    manager.add_payment(
+        PaymentRecord(
+            payment_hash="invoicehash",
+            payment_request="lninvoice",
+            amount=3,
+            status="succeeded",
+            type="invoice",
+            fees=0,
+            created_at=2.0,
+        )
+    )
+    manager.add_payment(
+        PaymentRecord(
+            payment_hash="failedhash",
+            payment_request="lnfailed",
+            amount=75,
+            status="failed",
+            type="payment",
+            fees=0,
+            created_at=3.0,
+        )
+    )
+
+    assert manager.get_payment_stats() == {
+        "total_payments": 3,
+        "total_invoices": 1,
+        "total_sent": 2,
+        "total_sent_amount": 100,
+        "total_received_amount": 3,
+        "total_fees_paid": 2,
+        "success_rate": 0.5,
+    }
+
+
+def test_payment_manager_accepts_large_integer_amounts(tmp_path):
+    large_amount = 10**1000
+    manager = PaymentManager(str(tmp_path))
+    manager.add_payment(
+        PaymentRecord(
+            payment_hash="largehash",
+            payment_request="lnlarge",
+            amount=large_amount,
+            status="succeeded",
+            type="payment",
+            fees=0,
+            created_at=1.0,
+        )
+    )
+
+    assert manager.get_payment_stats()["total_sent_amount"] == large_amount
