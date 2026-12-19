@@ -2,9 +2,13 @@
 
 import hashlib
 import json
+import logging
+from dataclasses import asdict
 
 import pytest
 
+import blncs.lightning.invoice_manager as invoice_mod
+import blncs.lightning.payment_manager as payment_mod
 from blncs.core.disaster_recovery import DisasterRecoverySystem
 from blncs.lightning.channel_manager import ChannelManager
 from blncs.lightning.htlc_manager import HTLCManager
@@ -150,6 +154,69 @@ def test_invoice_manager_accepts_zero_and_large_integer_amounts(tmp_path):
     assert zero_invoice.amount_sats == 0
     assert large_invoice.amount_sats == large_amount
     assert manager.get_invoice_stats()["total_amount_sats"] == large_amount
+
+
+def test_invoice_write_failure_preserves_existing_state_file(
+    tmp_path, monkeypatch, caplog
+):
+    data_dir = tmp_path / "invoices"
+    manager = InvoiceManager(str(data_dir))
+    created = manager.create_invoice(10, "valid")
+    state_file = data_dir / "invoices.json"
+    original = state_file.read_bytes()
+    expected = json.dumps({created.payment_hash: created.to_dict()}, indent=2).encode()
+    assert original == expected
+
+    def failing_dump(*args, **kwargs):
+        raise OSError("simulated write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(invoice_mod.json, "dump", failing_dump)
+        with caplog.at_level(logging.ERROR):
+            manager._save_invoices()
+
+    assert state_file.read_bytes() == original
+    assert "simulated write failure" in caplog.text
+    assert [path.name for path in data_dir.iterdir()] == ["invoices.json"]
+
+    manager._save_invoices()
+
+    assert state_file.read_bytes() == original
+
+
+def test_payment_write_failure_preserves_existing_state_file(
+    tmp_path, monkeypatch, caplog
+):
+    data_dir = tmp_path / "payments"
+    manager = PaymentManager(str(data_dir))
+    payment = PaymentRecord(
+        payment_hash="validhash",
+        payment_request="lnvalid",
+        amount=10,
+        status="succeeded",
+        type="payment",
+    )
+    manager.add_payment(payment)
+    state_file = data_dir / "payments.json"
+    original = state_file.read_bytes()
+    expected = json.dumps({"validhash": asdict(payment)}, indent=2).encode()
+    assert original == expected
+
+    def failing_dump(*args, **kwargs):
+        raise OSError("simulated write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(payment_mod.json, "dump", failing_dump)
+        with caplog.at_level(logging.ERROR):
+            manager.save_payments()
+
+    assert state_file.read_bytes() == original
+    assert "simulated write failure" in caplog.text
+    assert [path.name for path in data_dir.iterdir()] == ["payments.json"]
+
+    manager.save_payments()
+
+    assert state_file.read_bytes() == original
 
 
 def test_lightweight_manifest_loader_skips_bad_entry_and_loads_valid_entry(tmp_path):
