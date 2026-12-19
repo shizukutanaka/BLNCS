@@ -955,20 +955,14 @@ curl -X POST -H "Authorization: Bearer YOUR_TOKEN" \
   http://localhost:3000/api/system/backup
 
 # List backups
-python blncs_main.py backup list
-
-# Verify backup integrity
-python blncs_main.py backup verify <backup_id>
+python blncs_main.py backup --list
 ```
 
 ### Restore from Backup
 
 ```bash
-# Restore specific backup
-python blncs_main.py backup restore <backup_id> --path=/restore/location
-
-# Restore latest backup
-python blncs_main.py backup restore --latest --path=/restore/location
+# Restore specific backup (file name shown by backup --list)
+python blncs_main.py backup --restore --file <backup_filename>
 ```
 
 ## 📈 API Reference
