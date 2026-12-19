@@ -13,6 +13,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from .state_validation import validate_dataclass_shape
+except ImportError:
+    from state_validation import validate_dataclass_shape
+
 
 class HTLCState(Enum):
     """HTLC states"""
@@ -64,6 +69,7 @@ class HTLCManager:
         self.data_dir.mkdir(exist_ok=True)
 
         self.htlcs: Dict[str, HTLC] = {}
+        self.dropped_entry_count = 0
         self.payment_hash_map: Dict[str, str] = {}  # payment_hash -> htlc_id
 
         self.htlc_file = self.data_dir / "htlcs.json"
@@ -76,21 +82,57 @@ class HTLCManager:
 
         self._load_htlcs()
 
-    def _load_htlcs(self):
+    def _load_htlcs(self) -> int:
         """Load HTLCs from storage"""
+        dropped_count = 0
         if self.htlc_file.exists():
             try:
                 with open(self.htlc_file, "r") as f:
                     data = json.load(f)
-                    for htlc_id, htlc_data in data.items():
+                if not isinstance(data, dict):
+                    raise ValueError("HTLC state must be a JSON object")
+                for htlc_id, htlc_data in data.items():
+                    try:
+                        if not isinstance(htlc_data, dict):
+                            raise TypeError("HTLC entry must be a JSON object")
+                        htlc_data = dict(htlc_data)
                         htlc_data["state"] = HTLCState(htlc_data["state"])
                         htlc = HTLC(**htlc_data)
+                        validate_dataclass_shape(htlc, f"HTLC {htlc_id}")
+                        self._validate_htlc_invariants(htlc)
                         self.htlcs[htlc_id] = htlc
                         self.payment_hash_map[htlc.payment_hash] = htlc_id
+                    except Exception as entry_error:
+                        dropped_count += 1
+                        self.logger.warning(
+                            "Skipping invalid HTLC entry %s: %s",
+                            htlc_id,
+                            entry_error,
+                        )
 
                 self.logger.info(f"Loaded {len(self.htlcs)} HTLCs")
+                if dropped_count:
+                    self.logger.warning(
+                        "Dropped %d invalid HTLC entries while loading state",
+                        dropped_count,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load HTLCs: {e}")
+        self.dropped_entry_count = dropped_count
+        return dropped_count
+
+    def _validate_htlc_invariants(self, htlc: HTLC) -> None:
+        """Validate the same value invariants enforced when creating HTLCs."""
+        self._validate_htlc_amount(htlc.amount_sats)
+        self._validate_htlc_direction(htlc.direction)
+
+    def _validate_htlc_amount(self, amount_sats: int) -> None:
+        if amount_sats < self.min_htlc_value or amount_sats > self.max_htlc_value:
+            raise ValueError(f"Invalid HTLC amount: {amount_sats}")
+
+    def _validate_htlc_direction(self, direction: str) -> None:
+        if direction not in ["outgoing", "incoming"]:
+            raise ValueError(f"Invalid direction: {direction}")
 
     def _save_htlcs(self):
         """Save HTLCs to storage"""
@@ -111,16 +153,20 @@ class HTLCManager:
     ) -> Optional[HTLC]:
         """Create a new HTLC"""
         # Validate inputs
-        if amount_sats < self.min_htlc_value or amount_sats > self.max_htlc_value:
-            self.logger.error(f"Invalid HTLC amount: {amount_sats}")
+        try:
+            self._validate_htlc_amount(amount_sats)
+        except ValueError as e:
+            self.logger.error(str(e))
             return None
 
         if len(payment_hash) != 64:  # 32 bytes hex
             self.logger.error(f"Invalid payment hash length: {len(payment_hash)}")
             return None
 
-        if direction not in ["outgoing", "incoming"]:
-            self.logger.error(f"Invalid direction: {direction}")
+        try:
+            self._validate_htlc_direction(direction)
+        except ValueError as e:
+            self.logger.error(str(e))
             return None
 
         # Set expiry if not provided

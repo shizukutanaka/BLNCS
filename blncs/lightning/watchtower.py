@@ -12,6 +12,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+try:
+    from .state_validation import validate_dataclass_shape
+except ImportError:
+    from state_validation import validate_dataclass_shape
+
 
 @dataclass
 class ChannelAlert:
@@ -49,6 +54,9 @@ class LightningWatchtower:
 
         self.monitored_channels: Dict[str, ChannelState] = {}
         self.alerts: List[ChannelAlert] = []
+        self.dropped_entry_count = 0
+        self.dropped_channel_count = 0
+        self.dropped_alert_count = 0
         self.alert_handlers: List[callable] = []
 
         self.channels_file = self.data_dir / "watched_channels.json"
@@ -62,21 +70,45 @@ class LightningWatchtower:
 
         self._load_data()
 
-    def _load_data(self):
+    def _load_data(self) -> int:
         """Load watchtower data from storage"""
+        dropped_channels = 0
+        dropped_alerts = 0
+
         # Load monitored channels
         if self.channels_file.exists():
             try:
                 with open(self.channels_file, "r") as f:
                     data = json.load(f)
-                    for channel_id, channel_data in data.items():
-                        self.monitored_channels[channel_id] = ChannelState(
-                            **channel_data
+                if not isinstance(data, dict):
+                    raise ValueError("watched channel state must be a JSON object")
+                for channel_id, channel_data in data.items():
+                    try:
+                        if not isinstance(channel_data, dict):
+                            raise TypeError(
+                                "watched channel entry must be a JSON object"
+                            )
+                        channel = ChannelState(**channel_data)
+                        validate_dataclass_shape(
+                            channel, f"watched channel {channel_id}"
+                        )
+                        self.monitored_channels[channel_id] = channel
+                    except Exception as entry_error:
+                        dropped_channels += 1
+                        self.logger.warning(
+                            "Skipping invalid watched channel entry %s: %s",
+                            channel_id,
+                            entry_error,
                         )
 
                 self.logger.info(
                     f"Loaded {len(self.monitored_channels)} monitored channels"
                 )
+                if dropped_channels:
+                    self.logger.warning(
+                        "Dropped %d invalid watched channel entries while loading state",
+                        dropped_channels,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load channels: {e}")
 
@@ -85,12 +117,38 @@ class LightningWatchtower:
             try:
                 with open(self.alerts_file, "r") as f:
                     data = json.load(f)
-                    for alert_data in data:
-                        self.alerts.append(ChannelAlert(**alert_data))
+                if not isinstance(data, list):
+                    raise ValueError("watchtower alerts must be a JSON array")
+                for index, alert_data in enumerate(data):
+                    try:
+                        if not isinstance(alert_data, dict):
+                            raise TypeError(
+                                "watchtower alert entry must be a JSON object"
+                            )
+                        alert = ChannelAlert(**alert_data)
+                        validate_dataclass_shape(alert, f"watchtower alert {index}")
+                        self.alerts.append(alert)
+                    except Exception as entry_error:
+                        dropped_alerts += 1
+                        self.logger.warning(
+                            "Skipping invalid watchtower alert entry %s: %s",
+                            index,
+                            entry_error,
+                        )
 
                 self.logger.info(f"Loaded {len(self.alerts)} alerts")
+                if dropped_alerts:
+                    self.logger.warning(
+                        "Dropped %d invalid watchtower alert entries while loading state",
+                        dropped_alerts,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load alerts: {e}")
+
+        self.dropped_channel_count = dropped_channels
+        self.dropped_alert_count = dropped_alerts
+        self.dropped_entry_count = dropped_channels + dropped_alerts
+        return self.dropped_entry_count
 
     def _save_data(self):
         """Save watchtower data to storage"""

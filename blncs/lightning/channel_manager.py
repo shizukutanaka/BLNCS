@@ -11,6 +11,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from .state_validation import validate_dataclass_shape
+except ImportError:
+    from state_validation import validate_dataclass_shape
+
 
 class ChannelState(Enum):
     """Channel states"""
@@ -75,25 +80,49 @@ class ChannelManager:
         self.data_dir.mkdir(exist_ok=True)
 
         self.channels: Dict[str, Channel] = {}
+        self.dropped_entry_count = 0
         self.channel_file = self.data_dir / "channels.json"
         self.logger = logging.getLogger("BLNCS_ChannelManager")
 
         self._load_channels()
 
-    def _load_channels(self):
+    def _load_channels(self) -> int:
         """Load channels from storage"""
+        dropped_count = 0
         if self.channel_file.exists():
             try:
                 with open(self.channel_file, "r") as f:
                     data = json.load(f)
-                    for channel_id, channel_data in data.items():
+                if not isinstance(data, dict):
+                    raise ValueError("channel state must be a JSON object")
+                for channel_id, channel_data in data.items():
+                    try:
+                        if not isinstance(channel_data, dict):
+                            raise TypeError("channel entry must be a JSON object")
+                        channel_data = dict(channel_data)
                         # Convert state back to enum
                         channel_data["state"] = ChannelState(channel_data["state"])
-                        self.channels[channel_id] = Channel(**channel_data)
+                        channel = Channel(**channel_data)
+                        validate_dataclass_shape(channel, f"channel {channel_id}")
+                        self.channels[channel_id] = channel
+                    except Exception as entry_error:
+                        dropped_count += 1
+                        self.logger.warning(
+                            "Skipping invalid channel entry %s: %s",
+                            channel_id,
+                            entry_error,
+                        )
 
                 self.logger.info(f"Loaded {len(self.channels)} channels")
+                if dropped_count:
+                    self.logger.warning(
+                        "Dropped %d invalid channel entries while loading state",
+                        dropped_count,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load channels: {e}")
+        self.dropped_entry_count = dropped_count
+        return dropped_count
 
     def _save_channels(self):
         """Save channels to storage"""
