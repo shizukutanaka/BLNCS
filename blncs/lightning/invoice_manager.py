@@ -42,6 +42,15 @@ class Invoice:
         return asdict(self)
 
 
+def _validate_invoice_amount_sats(amount_sats: int) -> None:
+    if isinstance(amount_sats, bool) or not isinstance(amount_sats, int):
+        raise ValueError(f"invoice amount_sats must be an integer, got {amount_sats!r}")
+    if amount_sats < 0:
+        raise ValueError(
+            f"invoice amount_sats must be non-negative, got {amount_sats!r}"
+        )
+
+
 class InvoiceManager:
     """Lightning invoice management system"""
 
@@ -67,7 +76,9 @@ class InvoiceManager:
                     raise ValueError("invoice state must be a JSON object")
                 for payment_hash, invoice_data in data.items():
                     try:
-                        self.invoices[payment_hash] = Invoice(**invoice_data)
+                        invoice = Invoice(**invoice_data)
+                        _validate_invoice_amount_sats(invoice.amount_sats)
+                        self.invoices[payment_hash] = invoice
                     except Exception as entry_error:
                         dropped_count += 1
                         self.logger.warning(
@@ -100,6 +111,8 @@ class InvoiceManager:
         self, amount_sats: int, description: str = "", expiry_seconds: int = 3600
     ) -> Invoice:
         """Create a new Lightning invoice"""
+        _validate_invoice_amount_sats(amount_sats)
+
         # Generate payment hash and preimage
         preimage = secrets.token_bytes(32)
         payment_hash = hashlib.sha256(preimage).hexdigest()

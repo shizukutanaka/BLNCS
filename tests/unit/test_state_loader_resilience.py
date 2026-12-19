@@ -83,6 +83,70 @@ def test_invoice_loader_skips_bad_entry_and_save_preserves_valid_entries(tmp_pat
     assert stored["validinv"]["amount_sats"] == 10
 
 
+def _invoice_entry(payment_hash, amount_sats=10):
+    return {
+        "payment_hash": payment_hash,
+        "payment_request": f"ln{payment_hash}",
+        "amount_sats": amount_sats,
+        "description": "",
+        "expiry_seconds": 3600,
+        "created_at": 1.0,
+        "expires_at": 9999999999.0,
+        "status": "pending",
+        "settled_at": None,
+        "preimage": None,
+    }
+
+
+def test_invoice_loader_drops_invalid_amount_values(tmp_path):
+    data_dir = tmp_path / "invoices"
+    data_dir.mkdir()
+    entries = {
+        "validinv": _invoice_entry("validinv", amount_sats=10),
+        "amount-none": _invoice_entry("amount-none", amount_sats=None),
+        "amount-string": _invoice_entry("amount-string", amount_sats="10"),
+        "amount-nan": _invoice_entry("amount-nan", amount_sats=float("nan")),
+        "amount-inf": _invoice_entry("amount-inf", amount_sats=float("inf")),
+        "amount-neg-inf": _invoice_entry("amount-neg-inf", amount_sats=float("-inf")),
+        "amount-bool": _invoice_entry("amount-bool", amount_sats=True),
+        "amount-float": _invoice_entry("amount-float", amount_sats=2.5),
+        "amount-negative": _invoice_entry("amount-negative", amount_sats=-1),
+    }
+    (data_dir / "invoices.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    manager = InvoiceManager(str(data_dir))
+
+    assert set(manager.invoices) == {"validinv"}
+    assert manager.dropped_entry_count == 8
+    assert manager.get_invoice_stats()["total_amount_sats"] == 10
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, "10", True, 2.5, float("nan"), float("inf"), float("-inf"), -1],
+)
+def test_invoice_manager_rejects_invalid_amount_values_on_create(tmp_path, value):
+    manager = InvoiceManager(str(tmp_path))
+
+    with pytest.raises(ValueError, match="amount_sats"):
+        manager.create_invoice(value, "invalid amount")
+
+    assert manager.invoices == {}
+    assert not (tmp_path / "invoices.json").exists()
+
+
+def test_invoice_manager_accepts_zero_and_large_integer_amounts(tmp_path):
+    large_amount = 10**1000
+    manager = InvoiceManager(str(tmp_path))
+
+    zero_invoice = manager.create_invoice(0, "zero amount")
+    large_invoice = manager.create_invoice(large_amount, "large amount")
+
+    assert zero_invoice.amount_sats == 0
+    assert large_invoice.amount_sats == large_amount
+    assert manager.get_invoice_stats()["total_amount_sats"] == large_amount
+
+
 def test_lightweight_manifest_loader_skips_bad_entry_and_loads_valid_entry(tmp_path):
     backup_dir = tmp_path / "backups"
     backup_payload = tmp_path / "valid-backup.gz"
