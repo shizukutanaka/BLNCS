@@ -1,12 +1,17 @@
 """Regression tests for resilient loading of JSON state files."""
 
+import hashlib
 import json
 
 import pytest
 
 from blncs.core.disaster_recovery import DisasterRecoverySystem
+from blncs.lightning.channel_manager import ChannelManager
+from blncs.lightning.htlc_manager import HTLCManager
 from blncs.lightning.invoice_manager import InvoiceManager
 from blncs.lightning.payment_manager import PaymentManager, PaymentRecord
+from blncs.lightning.routing_manager import RoutingManager
+from blncs.lightning.watchtower import LightningWatchtower
 from blncs.utils.lightweight_backup import LightweightBackupManager
 
 
@@ -135,6 +140,250 @@ def test_disaster_recovery_metadata_loader_skips_bad_entry_and_loads_valid_entry
     assert [backup.backup_id for backup in system.list_backups()] == ["valid"]
     assert system.dropped_entry_count == 1
     assert system._load_metadata() == 1
+
+
+def _channel_entry(channel_id="valid-channel"):
+    return {
+        "channel_id": channel_id,
+        "remote_pubkey": "02" + "a" * 64,
+        "capacity_sats": 100000,
+        "local_balance_sats": 50000,
+        "remote_balance_sats": 50000,
+        "state": "active",
+        "private": False,
+        "created_at": 1.0,
+        "updated_at": 1.0,
+    }
+
+
+def test_channel_loader_skips_bad_entry_and_save_preserves_valid_entries(tmp_path):
+    data_dir = tmp_path / "channels"
+    data_dir.mkdir()
+    valid_channel = _channel_entry()
+    wrong_type_channel = _channel_entry("wrong-type")
+    wrong_type_channel["capacity_sats"] = "100000"
+    (data_dir / "channels.json").write_text(
+        json.dumps(
+            {
+                "bad": None,
+                "wrong-type": wrong_type_channel,
+                "valid": valid_channel,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manager = ChannelManager(str(data_dir))
+
+    assert set(manager.channels) == {"valid"}
+    assert manager.dropped_entry_count == 2
+    assert manager._load_channels() == 2
+
+    manager.add_channel("new-channel", "02" + "b" * 64, 10, 5, 5)
+
+    stored = json.loads((data_dir / "channels.json").read_text(encoding="utf-8"))
+    assert set(stored) == {"valid", "new-channel"}
+    assert stored["valid"]["capacity_sats"] == 100000
+
+
+def _htlc_entry(htlc_id, amount_sats=2000, direction="outgoing"):
+    return {
+        "htlc_id": htlc_id,
+        "payment_hash": hashlib.sha256(htlc_id.encode("utf-8")).hexdigest(),
+        "amount_sats": amount_sats,
+        "cltv_expiry": 750144,
+        "state": "pending",
+        "channel_id": "chan",
+        "direction": direction,
+        "created_at": 1.0,
+        "preimage": None,
+        "settled_at": None,
+    }
+
+
+def test_htlc_loader_skips_bad_entry_and_save_preserves_valid_entries(tmp_path):
+    data_dir = tmp_path / "htlcs"
+    data_dir.mkdir()
+    valid_htlc = _htlc_entry("valid")
+    wrong_type_htlc = _htlc_entry("wrong-type")
+    wrong_type_htlc["amount_sats"] = "2000"
+    (data_dir / "htlcs.json").write_text(
+        json.dumps({"bad": None, "wrong-type": wrong_type_htlc, "valid": valid_htlc}),
+        encoding="utf-8",
+    )
+
+    manager = HTLCManager(str(data_dir))
+
+    assert set(manager.htlcs) == {"valid"}
+    assert manager.dropped_entry_count == 2
+    assert manager._load_htlcs() == 2
+
+    created = manager.create_htlc("c" * 64, 2000, "chan2", "outgoing")
+
+    stored = json.loads((data_dir / "htlcs.json").read_text(encoding="utf-8"))
+    assert set(stored) == {"valid", created.htlc_id}
+    assert stored["valid"]["amount_sats"] == 2000
+
+
+@pytest.mark.parametrize(
+    "invalid_entry",
+    [
+        _htlc_entry("too-small", amount_sats=999),
+        _htlc_entry("too-large", amount_sats=(21000000 * 100000000) + 1),
+        _htlc_entry("bad-direction", direction="sideways"),
+    ],
+)
+def test_htlc_loader_applies_creation_value_invariants(tmp_path, invalid_entry):
+    data_dir = tmp_path / "htlcs"
+    data_dir.mkdir()
+    valid = _htlc_entry("valid")
+    minimum = _htlc_entry("minimum", amount_sats=1000)
+    maximum = _htlc_entry("maximum", amount_sats=21000000 * 100000000)
+    entries = {
+        invalid_entry["htlc_id"]: invalid_entry,
+        "valid": valid,
+        "minimum": minimum,
+        "maximum": maximum,
+    }
+    (data_dir / "htlcs.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    manager = HTLCManager(str(data_dir))
+
+    assert set(manager.htlcs) == {"valid", "minimum", "maximum"}
+    assert manager.dropped_entry_count == 1
+    assert invalid_entry["htlc_id"] not in manager.htlcs
+
+
+def test_htlc_creation_value_invariants_remain_rejected(tmp_path):
+    manager = HTLCManager(str(tmp_path))
+
+    assert manager.create_htlc("a" * 64, 999, "chan", "outgoing") is None
+    assert manager.create_htlc("b" * 64, 2000, "chan", "sideways") is None
+    assert manager.create_htlc("c" * 64, 1000, "chan", "incoming") is not None
+
+
+def test_watchtower_loader_skips_bad_channel_and_alert_entries(tmp_path):
+    data_dir = tmp_path / "watchtower"
+    data_dir.mkdir()
+    valid_channel = {
+        "channel_id": "valid",
+        "local_balance": 1,
+        "remote_balance": 2,
+        "commitment_number": 3,
+        "last_update": 1.0,
+        "node_pubkey": "node",
+        "is_active": True,
+    }
+    wrong_type_channel = dict(valid_channel, channel_id="wrong-type")
+    wrong_type_channel["local_balance"] = "1"
+    valid_alert = {
+        "channel_id": "valid",
+        "alert_type": "old_state",
+        "severity": "high",
+        "description": "x",
+        "detected_at": 1.0,
+        "block_height": 1,
+        "tx_id": None,
+        "resolved": False,
+    }
+    wrong_type_alert = dict(valid_alert, block_height="1")
+    (data_dir / "watched_channels.json").write_text(
+        json.dumps(
+            {"bad": None, "wrong-type": wrong_type_channel, "valid": valid_channel}
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "watchtower_alerts.json").write_text(
+        json.dumps([None, wrong_type_alert, valid_alert]),
+        encoding="utf-8",
+    )
+
+    watchtower = LightningWatchtower(str(data_dir))
+
+    assert set(watchtower.monitored_channels) == {"valid"}
+    assert len(watchtower.alerts) == 1
+    assert watchtower.alerts[0].channel_id == "valid"
+    assert watchtower.dropped_channel_count == 2
+    assert watchtower.dropped_alert_count == 2
+    assert watchtower.dropped_entry_count == 4
+
+    watchtower.update_channel_state("valid", 1, 2, 4)
+
+    stored_channels = json.loads(
+        (data_dir / "watched_channels.json").read_text(encoding="utf-8")
+    )
+    stored_alerts = json.loads(
+        (data_dir / "watchtower_alerts.json").read_text(encoding="utf-8")
+    )
+    assert set(stored_channels) == {"valid"}
+    assert len(stored_alerts) == 1
+    assert stored_alerts[0]["channel_id"] == "valid"
+
+
+def _route_entry(route_id="valid", hops=None):
+    if hops is None:
+        hops = []
+    return {
+        "route_id": route_id,
+        "hops": hops,
+        "total_amount_sats": 1,
+        "total_fee_sats": 0,
+        "total_delay_blocks": 0,
+        "success_probability": 1.0,
+        "created_at": 1.0,
+        "strategy": "balanced",
+    }
+
+
+def test_routing_loader_skips_bad_route_and_node_entries(tmp_path):
+    data_dir = tmp_path / "routing"
+    data_dir.mkdir()
+    valid_hop = {
+        "channel_id": "chan",
+        "node_pubkey": "node",
+        "amount_sats": 1,
+        "fee_sats": 0,
+        "delay_blocks": 6,
+        "probability": 1.0,
+    }
+    valid_route = _route_entry("valid", [valid_hop])
+    bad_nested_route = _route_entry("bad-nested", [dict(valid_hop, amount_sats="1")])
+    wrong_type_route = _route_entry("wrong-type")
+    wrong_type_route["total_amount_sats"] = "1"
+    valid_node = {
+        "pubkey": "valid",
+        "alias": "valid",
+        "channels": [],
+        "last_seen": 1.0,
+        "reliability_score": 1.0,
+        "avg_fee_rate": 0.0,
+    }
+    wrong_type_node = dict(valid_node, pubkey="wrong-type")
+    wrong_type_node["channels"] = "chan"
+    (data_dir / "routes.json").write_text(
+        json.dumps(
+            {
+                "bad": None,
+                "bad-nested": bad_nested_route,
+                "wrong-type": wrong_type_route,
+                "valid": valid_route,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "network_nodes.json").write_text(
+        json.dumps({"bad": None, "wrong-type": wrong_type_node, "valid": valid_node}),
+        encoding="utf-8",
+    )
+
+    manager = RoutingManager(str(data_dir))
+
+    assert set(manager.routes) == {"valid"}
+    assert len(manager.routes["valid"].hops) == 1
+    assert set(manager.nodes) == {"valid"}
+    assert manager.dropped_route_count == 3
+    assert manager.dropped_node_count == 2
+    assert manager.dropped_entry_count == 5
 
 
 def _payment_entry(payment_hash, amount=10, fees=0):
