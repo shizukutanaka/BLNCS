@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Union
 
+from .exceptions import ValidationError
+
 
 class ValidationLevel(Enum):
     """Validation strictness levels"""
@@ -48,6 +50,8 @@ class ValidationResult:
 
 class DataValidator:
     """Comprehensive data validator and sanitizer"""
+
+    _MAX_JSON_NESTING_DEPTH = 100
 
     def __init__(self, level: ValidationLevel = ValidationLevel.NORMAL):
         self.level = level
@@ -192,7 +196,12 @@ class DataValidator:
         """Validate JSON data structure"""
         try:
             if isinstance(data, str):
-                data = json.loads(data)
+                try:
+                    data = json.loads(data)
+                except RecursionError:
+                    return ValidationResult(
+                        valid=False, errors=[self._json_nesting_depth_message()]
+                    )
 
             if not isinstance(data, (dict, list)):
                 return ValidationResult(
@@ -213,6 +222,8 @@ class DataValidator:
 
             return ValidationResult(valid=True, sanitized_value=sanitized)
 
+        except ValidationError as e:
+            return ValidationResult(valid=False, errors=[str(e)])
         except json.JSONDecodeError as e:
             return ValidationResult(valid=False, errors=[f"Invalid JSON: {str(e)}"])
 
@@ -269,15 +280,45 @@ class DataValidator:
 
         return text
 
+    @classmethod
+    def _json_nesting_depth_message(cls) -> str:
+        return (
+            "JSON nesting exceeds the maximum supported depth "
+            f"of {cls._MAX_JSON_NESTING_DEPTH} levels"
+        )
+
+    @classmethod
+    def _validate_json_nesting(cls, data: Any):
+        """Reject JSON container nesting deeper than the configuration limit"""
+        stack = [(data, 0)]
+
+        while stack:
+            value, depth = stack.pop()
+
+            if not isinstance(value, (dict, list)):
+                continue
+
+            if depth > cls._MAX_JSON_NESTING_DEPTH:
+                raise ValidationError(cls._json_nesting_depth_message(), field="json")
+
+            children = value.values() if isinstance(value, dict) else value
+            for child in children:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+
     def sanitize_json(self, data: Any) -> Any:
-        """Recursively sanitize JSON data"""
+        """Recursively sanitize JSON data after validating its nesting depth"""
+        self._validate_json_nesting(data)
+        return self._sanitize_json_value(data)
+
+    def _sanitize_json_value(self, data: Any) -> Any:
         if isinstance(data, dict):
             return {
-                self.sanitize_text(str(k)): self.sanitize_json(v)
+                self.sanitize_text(str(k)): self._sanitize_json_value(v)
                 for k, v in data.items()
             }
         elif isinstance(data, list):
-            return [self.sanitize_json(item) for item in data]
+            return [self._sanitize_json_value(item) for item in data]
         elif isinstance(data, str):
             return self.sanitize_text(data)
         else:
