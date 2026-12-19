@@ -64,6 +64,38 @@ def test_existing_auth_storage_permissions_are_tightened(temp_auth_file):
     assert stat.S_IMODE(os.stat(temp_auth_file).st_mode) == 0o600
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("iterations", None),
+        ("iterations", 0),
+        ("expires_at", "not-a-float"),
+        ("last_used_at", "not-a-float"),
+        ("api_key_hash", None),
+        ("salt", None),
+    ],
+)
+def test_malformed_stored_token_is_discarded_without_breaking_valid_token(
+    temp_auth_file, field, value
+):
+    auth = SimpleAuth(str(temp_auth_file))
+    valid_key = auth.generate_api_key("valid", permissions={"read": True})
+
+    persisted = load_auth_json(temp_auth_file)
+    malformed = dict(persisted["tokens"][0])
+    malformed["token_id"] = "malformed-first"
+    malformed[field] = value
+    persisted["tokens"] = [malformed] + persisted["tokens"]
+    temp_auth_file.write_text(json.dumps(persisted), encoding="utf-8")
+
+    reloaded = SimpleAuth(str(temp_auth_file))
+
+    assert "malformed-first" not in reloaded._tokens
+    token = reloaded.validate_api_key(valid_key)
+    assert token is not None
+    assert token.token_id == "valid"
+
+
 def test_rotate_api_key_invalidates_old_key(temp_auth_file):
     auth = SimpleAuth(str(temp_auth_file))
     original_key = auth.generate_api_key(

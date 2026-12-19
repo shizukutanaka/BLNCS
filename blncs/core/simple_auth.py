@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import tempfile
@@ -129,19 +130,55 @@ class AuthToken:
         }
         return data
 
+    @staticmethod
+    def _finite_float(value: Any, field_name: str) -> float:
+        """Convert a persisted numeric field to a finite float."""
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a finite number")
+        converted = float(value)
+        if not math.isfinite(converted):
+            raise ValueError(f"{field_name} must be a finite number")
+        return converted
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AuthToken":
+        """Create a token from persisted data, rejecting unusable entries."""
+        api_key_hash = data["api_key_hash"]
+        salt = data["salt"]
+        iterations = data.get("iterations", DEFAULT_ITERATIONS)
+        if not isinstance(api_key_hash, str) or not api_key_hash:
+            raise ValueError("api_key_hash must be a non-empty string")
+        if not isinstance(salt, str) or not salt:
+            raise ValueError("salt must be a non-empty string")
+        if (
+            isinstance(iterations, bool)
+            or not isinstance(iterations, int)
+            or iterations < 1
+        ):
+            raise ValueError("iterations must be a positive integer")
+
+        expires_at = data.get("expires_at")
+        if expires_at is not None:
+            expires_at = cls._finite_float(expires_at, "expires_at")
+        last_used_at = data.get("last_used_at")
+        if last_used_at is not None:
+            last_used_at = cls._finite_float(last_used_at, "last_used_at")
+
         return cls(
             token_id=data["token_id"],
-            api_key_hash=data["api_key_hash"],
-            salt=data["salt"],
-            iterations=data.get("iterations", DEFAULT_ITERATIONS),
+            api_key_hash=api_key_hash,
+            salt=salt,
+            iterations=iterations,
             permissions=dict(data.get("permissions", DEFAULT_PERMISSIONS)),
-            created_at=float(data.get("created_at", time.time())),
-            updated_at=float(data.get("updated_at", time.time())),
-            expires_at=data.get("expires_at"),
+            created_at=cls._finite_float(
+                data.get("created_at", time.time()), "created_at"
+            ),
+            updated_at=cls._finite_float(
+                data.get("updated_at", time.time()), "updated_at"
+            ),
+            expires_at=expires_at,
             usage_count=int(data.get("usage_count", 0)),
-            last_used_at=data.get("last_used_at"),
+            last_used_at=last_used_at,
             metadata=dict(data.get("metadata", {})),
         )
 
