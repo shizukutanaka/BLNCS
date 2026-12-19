@@ -12,6 +12,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    from .state_validation import validate_dataclass_shape
+except ImportError:
+    from state_validation import validate_dataclass_shape
+
 
 class RouteStrategy(Enum):
     """Routing strategy types"""
@@ -89,6 +94,9 @@ class RoutingManager:
 
         self.routes: Dict[str, PaymentRoute] = {}
         self.nodes: Dict[str, NetworkNode] = {}
+        self.dropped_entry_count = 0
+        self.dropped_route_count = 0
+        self.dropped_node_count = 0
         self.channels: Dict[str, Dict[str, Any]] = {}
 
         self.routes_file = self.data_dir / "routes.json"
@@ -103,21 +111,46 @@ class RoutingManager:
 
         self._load_data()
 
-    def _load_data(self):
+    def _load_data(self) -> int:
         """Load routing data from storage"""
+        dropped_routes = 0
+        dropped_nodes = 0
+
         # Load routes
         if self.routes_file.exists():
             try:
                 with open(self.routes_file, "r") as f:
                     data = json.load(f)
-                    for route_id, route_data in data.items():
+                if not isinstance(data, dict):
+                    raise ValueError("route state must be a JSON object")
+                for route_id, route_data in data.items():
+                    try:
+                        if not isinstance(route_data, dict):
+                            raise TypeError("route entry must be a JSON object")
+                        route_data = dict(route_data)
                         route_data["strategy"] = RouteStrategy(route_data["strategy"])
+                        if not isinstance(route_data["hops"], list):
+                            raise TypeError("route hops must be a JSON array")
                         route_data["hops"] = [
                             RouteHop(**hop) for hop in route_data["hops"]
                         ]
-                        self.routes[route_id] = PaymentRoute(**route_data)
+                        route = PaymentRoute(**route_data)
+                        validate_dataclass_shape(route, f"route {route_id}")
+                        self.routes[route_id] = route
+                    except Exception as entry_error:
+                        dropped_routes += 1
+                        self.logger.warning(
+                            "Skipping invalid route entry %s: %s",
+                            route_id,
+                            entry_error,
+                        )
 
                 self.logger.info(f"Loaded {len(self.routes)} routes")
+                if dropped_routes:
+                    self.logger.warning(
+                        "Dropped %d invalid route entries while loading state",
+                        dropped_routes,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load routes: {e}")
 
@@ -126,12 +159,36 @@ class RoutingManager:
             try:
                 with open(self.nodes_file, "r") as f:
                     data = json.load(f)
-                    for pubkey, node_data in data.items():
-                        self.nodes[pubkey] = NetworkNode(**node_data)
+                if not isinstance(data, dict):
+                    raise ValueError("network node state must be a JSON object")
+                for pubkey, node_data in data.items():
+                    try:
+                        if not isinstance(node_data, dict):
+                            raise TypeError("network node entry must be a JSON object")
+                        node = NetworkNode(**node_data)
+                        validate_dataclass_shape(node, f"network node {pubkey}")
+                        self.nodes[pubkey] = node
+                    except Exception as entry_error:
+                        dropped_nodes += 1
+                        self.logger.warning(
+                            "Skipping invalid network node entry %s: %s",
+                            pubkey,
+                            entry_error,
+                        )
 
                 self.logger.info(f"Loaded {len(self.nodes)} network nodes")
+                if dropped_nodes:
+                    self.logger.warning(
+                        "Dropped %d invalid network node entries while loading state",
+                        dropped_nodes,
+                    )
             except Exception as e:
                 self.logger.error(f"Failed to load nodes: {e}")
+
+        self.dropped_route_count = dropped_routes
+        self.dropped_node_count = dropped_nodes
+        self.dropped_entry_count = dropped_routes + dropped_nodes
+        return self.dropped_entry_count
 
     def _save_routes(self):
         """Save routes to storage"""
