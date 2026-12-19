@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import secrets
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -89,11 +90,31 @@ class InvoiceManager:
 
     def _save_invoices(self):
         """Save invoices to storage"""
+        data = {hash: invoice.to_dict() for hash, invoice in self.invoices.items()}
+        parent = self.invoice_file.parent
+        tmp_path = None
         try:
-            data = {hash: invoice.to_dict() for hash, invoice in self.invoices.items()}
-            with open(self.invoice_file, "w") as f:
+            parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w",
+                dir=str(parent),
+                prefix=f".{self.invoice_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
                 json.dump(data, f, indent=2)
+            tmp_path.replace(self.invoice_file)
         except Exception as e:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    self.logger.warning(
+                        "Failed to remove temporary invoice storage file %s: %s",
+                        tmp_path,
+                        cleanup_error,
+                    )
             self.logger.error(f"Failed to save invoices: {e}")
 
     def create_invoice(

@@ -5,9 +5,11 @@ Lightning Payment Manager
 
 import json
 import logging
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -85,15 +87,32 @@ class PaymentManager:
 
     def save_payments(self):
         """支払い履歴保存"""
+        data = {hash: asdict(payment) for hash, payment in self.payments.items()}
+        payments_file = Path(self.data_dir) / "payments.json"
+        parent = payments_file.parent
+        tmp_path = None
         try:
-            import os
-
-            os.makedirs(self.data_dir, exist_ok=True)
-            payments_file = os.path.join(self.data_dir, "payments.json")
-            data = {hash: asdict(payment) for hash, payment in self.payments.items()}
-            with open(payments_file, "w") as f:
+            parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w",
+                dir=str(parent),
+                prefix=f".{payments_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
                 json.dump(data, f, indent=2)
+            tmp_path.replace(payments_file)
         except Exception as e:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    logger.warning(
+                        "Failed to remove temporary payment storage file %s: %s",
+                        tmp_path,
+                        cleanup_error,
+                    )
             logger.error(f"Failed to save payments: {e}")
 
     def add_payment(self, payment: PaymentRecord):
