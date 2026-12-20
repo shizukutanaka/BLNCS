@@ -63,6 +63,28 @@ class BackupManager:
         start_time = time.time()
 
         try:
+            if not config.source_paths:
+                return BackupResult(
+                    success=False,
+                    duration=time.time() - start_time,
+                    error_message="No backup source paths provided",
+                )
+
+            missing_sources = [
+                source_path
+                for source_path in config.source_paths
+                if not Path(source_path).exists()
+            ]
+            if len(missing_sources) == len(config.source_paths):
+                return BackupResult(
+                    success=False,
+                    duration=time.time() - start_time,
+                    error_message=(
+                        "No backup source paths exist: "
+                        + ", ".join(missing_sources)
+                    ),
+                )
+
             # Generate backup filename
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             backup_name = f"{config.name}_{timestamp}"
@@ -187,7 +209,9 @@ class BackupManager:
         dest.mkdir(exist_ok=True)
 
         for file_path in source.rglob("*"):
-            if file_path.is_file() and self._should_include_file(file_path, config):
+            if file_path.is_dir():
+                (dest / file_path.relative_to(source)).mkdir(parents=True, exist_ok=True)
+            elif file_path.is_file() and self._should_include_file(file_path, config):
                 relative_path = file_path.relative_to(source)
                 dest_file = dest / relative_path
                 dest_file.parent.mkdir(parents=True, exist_ok=True)
@@ -205,8 +229,12 @@ class BackupManager:
         file_count = 0
         total_size = 0
 
+        tar.add(source, arcname=source.name, recursive=False)
         for file_path in source.rglob("*"):
-            if file_path.is_file() and self._should_include_file(file_path, config):
+            if file_path.is_dir():
+                arcname = str(file_path.relative_to(source.parent))
+                tar.add(file_path, arcname=arcname, recursive=False)
+            elif file_path.is_file() and self._should_include_file(file_path, config):
                 arcname = str(file_path.relative_to(source.parent))
                 tar.add(file_path, arcname=arcname)
                 file_count += 1
@@ -269,7 +297,7 @@ class BackupManager:
         backups = []
 
         for backup_path in self.base_backup_dir.glob("*"):
-            if backup_path.is_file():
+            if backup_path.is_file() or backup_path.is_dir():
                 stat = backup_path.stat()
                 backups.append(
                     {
@@ -281,7 +309,7 @@ class BackupManager:
                         ),
                         "type": (
                             "compressed"
-                            if backup_path.suffix.startswith(".tar")
+                            if ".tar" in backup_path.suffixes
                             else "uncompressed"
                         ),
                     }
@@ -297,9 +325,14 @@ class BackupManager:
         removed_count = 0
 
         for backup_path in self.base_backup_dir.glob("*"):
-            if backup_path.is_file() and backup_path.stat().st_mtime < cutoff_time:
+            if (
+                backup_path.is_file() or backup_path.is_dir()
+            ) and backup_path.stat().st_mtime < cutoff_time:
                 try:
-                    backup_path.unlink()
+                    if backup_path.is_dir():
+                        shutil.rmtree(backup_path)
+                    else:
+                        backup_path.unlink()
                     removed_count += 1
                 except Exception as e:
                     logger.warning(f"Failed to remove old backup {backup_path}: {e}")

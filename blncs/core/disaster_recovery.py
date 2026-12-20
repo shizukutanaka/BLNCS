@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import shutil
 import tarfile
 import tempfile
@@ -53,6 +54,50 @@ class BackupMetadata:
     duration_seconds: float
     verified: bool = False
     verification_timestamp: Optional[str] = None
+
+
+def _validate_backup_metadata_shape(backup: BackupMetadata) -> None:
+    if not isinstance(backup.backup_id, str) or not backup.backup_id:
+        raise TypeError("backup_id must be a non-empty string")
+    if not isinstance(backup.timestamp, str):
+        raise TypeError("timestamp must be a string")
+    if not isinstance(backup.backup_type, str):
+        raise TypeError("backup_type must be a string")
+    if not isinstance(backup.status, str):
+        raise TypeError("status must be a string")
+    if (
+        isinstance(backup.size_bytes, bool)
+        or not isinstance(backup.size_bytes, int)
+        or backup.size_bytes < 0
+    ):
+        raise TypeError("size_bytes must be a non-negative integer")
+    if (
+        isinstance(backup.file_count, bool)
+        or not isinstance(backup.file_count, int)
+        or backup.file_count < 0
+    ):
+        raise TypeError("file_count must be a non-negative integer")
+    if not isinstance(backup.checksum, str):
+        raise TypeError("checksum must be a string")
+    if not isinstance(backup.source_paths, list) or not all(
+        isinstance(path, str) for path in backup.source_paths
+    ):
+        raise TypeError("source_paths must be a list of strings")
+    if not isinstance(backup.backup_path, str) or not backup.backup_path:
+        raise TypeError("backup_path must be a non-empty string")
+    if (
+        isinstance(backup.duration_seconds, bool)
+        or not isinstance(backup.duration_seconds, (int, float))
+        or not math.isfinite(backup.duration_seconds)
+        or backup.duration_seconds < 0
+    ):
+        raise TypeError("duration_seconds must be a non-negative finite number")
+    if not isinstance(backup.verified, bool):
+        raise TypeError("verified must be a boolean")
+    if backup.verification_timestamp is not None and not isinstance(
+        backup.verification_timestamp, str
+    ):
+        raise TypeError("verification_timestamp must be a string or None")
 
 
 class DisasterRecoverySystem:
@@ -106,6 +151,7 @@ class DisasterRecoverySystem:
             for index, backup_data in enumerate(backup_entries):
                 try:
                     backup = BackupMetadata(**backup_data)
+                    _validate_backup_metadata_shape(backup)
                     self._backups[backup.backup_id] = backup
                 except Exception as entry_error:
                     dropped_count += 1
@@ -167,6 +213,12 @@ class DisasterRecoverySystem:
 
         logger.info("Creating %s backup: %s", backup_type.value, backup_id)
 
+        if not source_paths or not any(
+            Path(source).exists() for source in source_paths
+        ):
+            logger.error("No backup source paths exist for %s", backup_id)
+            return None
+
         # Create backup directory
         backup_dir = self.backup_root / backup_id
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -190,12 +242,13 @@ class DisasterRecoverySystem:
                         tar.add(source, arcname=source.name)
                         file_count += 1
                     elif source.is_dir():
+                        tar.add(source, arcname=source.name, recursive=False)
                         for file_path in source.rglob("*"):
-                            if file_path.is_file():
-                                tar.add(
-                                    file_path,
-                                    arcname=str(file_path.relative_to(source.parent)),
-                                )
+                            arcname = str(file_path.relative_to(source.parent))
+                            if file_path.is_dir():
+                                tar.add(file_path, arcname=arcname, recursive=False)
+                            elif file_path.is_file():
+                                tar.add(file_path, arcname=arcname)
                                 file_count += 1
 
             # Calculate checksum

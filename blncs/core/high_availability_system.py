@@ -419,6 +419,12 @@ class IntelligentBackupManager:
     def _perform_backup(self, job: BackupJob) -> bool:
         """バックアップを実行"""
         try:
+            if not job.source_paths or not any(
+                Path(source).exists() for source in job.source_paths
+            ):
+                logger.error(f"バックアップ対象が存在しません: {job.job_id}")
+                return False
+
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             backup_name = f"{job.backup_type.value}_{timestamp}"
             backup_path = self.backup_root / job.job_id / backup_name
