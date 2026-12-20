@@ -1225,9 +1225,23 @@ class ConfigManager:
         """Restore configuration from backup"""
         try:
             import shutil
+            import tempfile
 
-            if not Path(backup_path).exists():
+            backup_file = Path(backup_path)
+            if not backup_file.exists():
                 raise ConfigurationError(f"Backup file does not exist: {backup_path}")
+
+            try:
+                with open(backup_file, "r", encoding="utf-8") as f:
+                    if self._config_path.suffix in {".yaml", ".yml"}:
+                        backup_data = yaml.safe_load(f)
+                        if backup_data is None:
+                            backup_data = {}
+                    else:
+                        backup_data = json.load(f)
+                self._validate_loaded_config_data(backup_data)
+            except Exception as e:
+                raise ConfigurationError(f"Backup file is not valid configuration: {e}")
 
             # Create backup of current config before restore. Use a
             # distinct, microsecond-resolution name: the default backup
@@ -1238,8 +1252,28 @@ class ConfigManager:
                 backup_path=f"{self.config_path}.pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
             )
 
-            # Restore from backup
-            shutil.copy2(backup_path, self.config_path)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=str(self._config_path.parent),
+                    prefix=f".{self._config_path.name}.",
+                    suffix=".restore-tmp",
+                    delete=False,
+                ) as temp_file:
+                    temp_path = Path(temp_file.name)
+                shutil.copy2(backup_file, temp_path)
+                temp_path.replace(self._config_path)
+            except Exception:
+                if temp_path is not None:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError as cleanup_error:
+                        logger.warning(
+                            f"Failed to remove temporary restore file {temp_path}: {cleanup_error}"
+                        )
+                raise
+
             self.reload()
 
             logger.info(f"Configuration restored from backup: {backup_path}")

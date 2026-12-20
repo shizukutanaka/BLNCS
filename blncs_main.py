@@ -2197,6 +2197,7 @@ def cmd_backup(args, config, logger):
     from datetime import datetime, timedelta
     import threading
     import time
+    import tempfile
 
     db_path = config.get('database.path', 'data/blncs.db')
     backup_dir = Path('backups')
@@ -2312,6 +2313,27 @@ def cmd_backup(args, config, logger):
             return
 
         try:
+            def is_valid_sqlite_backup(path):
+                try:
+                    with open(path, "rb") as backup_file:
+                        if backup_file.read(16) != b"SQLite format 3\x00":
+                            return False
+
+                    uri = path.resolve().as_uri() + "?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True)
+                    try:
+                        row = conn.execute("PRAGMA integrity_check").fetchone()
+                    finally:
+                        conn.close()
+                    return bool(row and row[0] == "ok")
+                except (OSError, sqlite3.Error):
+                    return False
+
+            if not is_valid_sqlite_backup(backup_path):
+                print("❌ Backup is not a valid SQLite database")
+                logger.error(f"Invalid SQLite backup rejected: {backup_path}")
+                return
+
             # 現在のDBをバックアップ
             if Path(db_path).exists():
                 backup_current = f"{db_path}.backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -2319,7 +2341,27 @@ def cmd_backup(args, config, logger):
                 print(f"💾 現在のDBをバックアップ: {backup_current}")
 
             # 復元実行
-            shutil.copy2(backup_path, db_path)
+            db_target = Path(db_path)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=str(db_target.parent),
+                    prefix=f".{db_target.name}.",
+                    suffix=".restore-tmp",
+                    delete=False,
+                ) as temp_file:
+                    temp_path = Path(temp_file.name)
+                shutil.copy2(backup_path, temp_path)
+                temp_path.replace(db_target)
+            except Exception:
+                if temp_path is not None:
+                    try:
+                        temp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+
             print(f"✅ 復元完了: {backup_path} -> {db_path}")
             logger.info(f"Database restored from: {backup_path}")
 

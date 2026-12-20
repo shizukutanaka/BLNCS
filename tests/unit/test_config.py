@@ -179,6 +179,19 @@ class TestConfigManager(unittest.TestCase):
         # Clean up
         Path(backup_path).unlink()
 
+    def test_invalid_backup_is_rejected_without_replacing_active_config(self):
+        """A structurally invalid backup must not clobber the active config."""
+        config = ConfigManager(config_path=str(self.config_path))
+        original_bytes = self.config_path.read_bytes()
+        invalid_backup = Path(self.temp_dir) / "invalid.backup"
+        invalid_backup.write_text(json.dumps(["not", "a", "config"]))
+
+        with self.assertRaises(ConfigurationError):
+            config.restore_from_backup(str(invalid_backup))
+
+        self.assertEqual(self.config_path.read_bytes(), original_bytes)
+        self.assertEqual(config.get("api.port"), 3000)
+
     def test_config_environment_variables(self):
         """Test environment variable overrides"""
         with patch.dict(

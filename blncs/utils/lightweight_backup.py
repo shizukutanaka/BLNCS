@@ -7,6 +7,7 @@ Enhanced with integrity verification and encryption
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -55,6 +56,33 @@ class BackupInfo:
         return current_checksum == self.checksum
 
 
+def _validate_backup_info_shape(backup: BackupInfo) -> None:
+    if not isinstance(backup.path, str) or not backup.path:
+        raise TypeError("backup path must be a non-empty string")
+    if (
+        isinstance(backup.timestamp, bool)
+        or not isinstance(backup.timestamp, (int, float))
+        or not math.isfinite(backup.timestamp)
+    ):
+        raise TypeError("backup timestamp must be a finite number")
+    if (
+        isinstance(backup.size_bytes, bool)
+        or not isinstance(backup.size_bytes, int)
+        or backup.size_bytes < 0
+    ):
+        raise TypeError("backup size_bytes must be a non-negative integer")
+    if not isinstance(backup.backup_type, str):
+        raise TypeError("backup type must be a string")
+    if not isinstance(backup.checksum, str):
+        raise TypeError("backup checksum must be a string")
+    if not isinstance(backup.encrypted, bool):
+        raise TypeError("backup encrypted flag must be a boolean")
+    if not isinstance(backup.compressed, bool):
+        raise TypeError("backup compressed flag must be a boolean")
+    if not isinstance(backup.metadata, dict):
+        raise TypeError("backup metadata must be a dict")
+
+
 class LightweightBackupManager:
     """Lightweight backup management with enhanced features"""
 
@@ -86,6 +114,7 @@ class LightweightBackupManager:
                 for index, item in enumerate(backup_entries):
                     try:
                         backup = BackupInfo(**item)
+                        _validate_backup_info_shape(backup)
                     except Exception as entry_error:
                         dropped_count += 1
                         print(
@@ -228,7 +257,11 @@ class LightweightBackupManager:
                 tar.extractall(staging, filter="data")
 
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(staging, target.parent, dirs_exist_ok=True, symlinks=True)
+            entries = list(staging.iterdir())
+            if len(entries) == 1 and entries[0].is_dir():
+                shutil.copytree(entries[0], target, dirs_exist_ok=True, symlinks=True)
+            else:
+                shutil.copytree(staging, target, dirs_exist_ok=True, symlinks=True)
 
     def restore_backup(self, backup_path: str, target_path: str) -> bool:
         """Restore a backup file to the target path"""
@@ -236,6 +269,20 @@ class LightweightBackupManager:
         target = Path(target_path)
 
         if not backup_file.exists():
+            return False
+
+        backup_file_resolved = backup_file.resolve()
+        registered_backup = None
+        for backup in self.backups:
+            if Path(backup.path).resolve() == backup_file_resolved:
+                registered_backup = backup
+                break
+
+        if registered_backup is not None and not registered_backup.verify_integrity():
+            print(
+                "Restore failed: registered backup integrity check failed: "
+                f"{backup_file}"
+            )
             return False
 
         try:

@@ -1,6 +1,7 @@
 """Regression tests for disaster-recovery restore safety."""
 
 import gzip
+import json
 import zlib
 from pathlib import Path
 
@@ -82,6 +83,51 @@ def _existing_restore_target(tmp_path, source: Path):
     return restore_to, existing
 
 
+def test_backup_with_only_missing_sources_is_not_reported_successful(tmp_path):
+    backup_root = tmp_path / "backups"
+    system = DisasterRecoverySystem(str(backup_root))
+
+    metadata = system.create_backup(
+        [str(tmp_path / "does-not-exist")], BackupType.FULL, backup_id="missing"
+    )
+
+    assert metadata is None
+    assert system.list_backups() == []
+    assert list(backup_root.iterdir()) == []
+
+
+def test_metadata_loader_drops_entries_with_wrong_field_types(tmp_path):
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir()
+    archive = tmp_path / "valid-backup.tar.gz"
+    archive.write_bytes(b"backup")
+    valid_entry = {
+        "backup_id": "valid",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "backup_type": "full",
+        "status": "completed",
+        "size_bytes": 1,
+        "file_count": 1,
+        "checksum": "checksum",
+        "source_paths": [],
+        "backup_path": str(archive),
+        "duration_seconds": 0.1,
+    }
+    malformed_entry = dict(valid_entry)
+    malformed_entry["backup_id"] = "malformed"
+    malformed_entry["size_bytes"] = "1"
+    (backup_root / "backups.json").write_text(
+        json.dumps({"backups": [malformed_entry, valid_entry]}),
+        encoding="utf-8",
+    )
+
+    system = DisasterRecoverySystem(str(backup_root))
+
+    assert [backup.backup_id for backup in system.list_backups()] == ["valid"]
+    assert system.dropped_entry_count == 1
+    assert system.get_backup_stats()["total_size_mb"] == 0.0
+
+
 def test_truncated_archive_restore_does_not_overwrite_existing_files(tmp_path):
     system, source, archive_path = _create_two_file_backup(tmp_path)
     _write_truncated_gzip_tar(archive_path)
@@ -106,6 +152,22 @@ def test_incomplete_archive_is_not_reported_as_successful_restore(tmp_path):
 
     assert existing.read_text(encoding="utf-8") == "existing-content\n"
     assert not (restore_to / source.name / "second.txt").exists()
+
+
+def test_backup_restore_preserves_empty_directories(tmp_path):
+    source = tmp_path / "source"
+    empty_nested = source / "empty" / "nested"
+    empty_nested.mkdir(parents=True)
+    system = DisasterRecoverySystem(str(tmp_path / "backups"))
+    metadata = system.create_backup(
+        [str(source)], BackupType.FULL, backup_id="empty-directory-test"
+    )
+    assert metadata is not None
+    restore_to = tmp_path / "restore"
+
+    assert system.restore_backup("empty-directory-test", str(restore_to))
+
+    assert (restore_to / source.name / "empty" / "nested").is_dir()
 
 
 def test_valid_backup_restore_still_replaces_target_contents(tmp_path):
